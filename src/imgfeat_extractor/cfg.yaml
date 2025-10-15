@@ -1,0 +1,42 @@
+MODEL:
+  ADD_NECK: false
+  BACKBONE:
+    FREEZE: true
+    NUM_LAYERS: 50
+    OUT_CHANNELS: 2048
+    TYPE: vit
+  FC_HEAD:
+    NUM_FEATURES: 1024
+  FLOW:
+    CONTEXT_FEATURES: 2048
+    DIM: 144
+    LAYER_DEPTH: 2
+    LAYER_HIDDEN_FEATURES: 1024
+    NUM_LAYERS: 4
+  IMAGE_MEAN:
+  - 0.485
+  - 0.456
+  - 0.406
+  IMAGE_SIZE: 256
+  IMAGE_STD:
+  - 0.229
+  - 0.224
+  - 0.225
+  SMPL_HEAD:
+    IN_CHANNELS: 2048
+    TRANSFORMER_DECODER:
+      context_dim: 1280
+      depth: 6
+      dim_head: 64
+      dropout: 0.0
+      emb_dropout: 0.0
+      heads: 8
+      mlp_dim: 1024
+      norm: layer
+    TYPE: transformer_decoder
+SMPL:
+  GENDER: neutral
+  JOINT_REGRESSOR_EXTRA: data/SMPL_to_J19.pkl
+  MEAN_PARAMS: /home/usuaris/imatge/jorge.pueyo/Multi-GVHMR/hmr4d/network/hmr2/configs/smpl_mean_params.npz
+  MODEL_PATH: data/smpl
+  NUM_BODY_JOINTS: 23

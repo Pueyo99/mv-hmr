@@ -1,0 +1,8 @@
+body_models/*
+outputs
+predictions
+renders
+logs
+__pycache__/
+train.sh
+eval.sh

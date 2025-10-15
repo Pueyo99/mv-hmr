@@ -1,0 +1,60 @@
+# configs/train.yaml
+defaults:
+  - _self_
+  #- override hydra/job_logging: colorlog
+  # - datasets: 
+  #   - bedlam
+  #   - threedpw
+  #   - h36m
+
+wandb:
+  enabled: true
+  project: mv-stam-hmr
+  mode: online
+  log_weights: false
+
+experiment:
+  name: rnn_attn
+  #name: pbh_${model.attention_type}_spatialratio_${model.spatial_dim_factor}_lr_${train.optimizer.lr}_clip_${train.grad_clip}
+  output_dir: outputs/${experiment.name}
+
+train:
+  batch_size: 28
+  num_epochs: 1000
+  grad_acc_steps: 1
+  optimizer: 
+    lr: 8e-4
+    betas: [0.95, 0.999]
+    warmup_steps: 100
+    eps: 1e-5
+  grad_clip: 3.0
+  num_workers: 6
+  checkpoint_freq: 10
+  seed: 42
+  resume_from: null
+
+val:
+  val_freq: 10
+  batch_size: 32
+  num_workers: 4
+  patience : 50
+
+model:
+  latent_dim: 512
+  attention_type: "sequential"
+  attn_mean_seq: False
+  attn_window: 2
+  temporal_layers: 12
+  spatial_layers: 0
+  spatial_dim_factor: 4.0
+  betas_avg: "rnn_attn"
+
+weights:
+  cr_j3d: 500.
+  transl_c: 1.
+  cr_verts: 500.
+  j2d: 1000.
+  verts2d: 1000.
+  transl_w: 1.
+  static_conf_bce: 1.
+  iprd: 1.

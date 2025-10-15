@@ -1,0 +1,552 @@
+import torch
+from einops import rearrange
+from torchmetrics import Metric
+
+
+class SMPLMetric(Metric):
+    def __init__(self, smplx) -> None:
+        super().__init__()
+        self.smplx = smplx
+
+        # Initialize the metric state
+        self.add_state("pa_mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("pve", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("mp_pa_mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("inter_dist", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("accel", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("total_samples", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("accel_samples", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("total_sequences", default=torch.tensor(0), dist_reduce_fx="sum")
+
+    def update(
+        self,
+        preds: torch.Tensor,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+        ptr: torch.Tensor,
+    ):
+        m2mm = 1e3  # Convert meters to millimeters
+
+        pred_verts, pred_j3d = self.smplx(**preds)
+        target_verts, target_j3d = self.smplx(**target)
+
+        P, L, C = pred_j3d.shape[:3]
+        self.total_samples += P * L * C
+        self.total_sequences += ptr.shape[0] - 1
+
+        # Compute the Multi-Person metrics
+
+        self.mp_pa_mpjpe += (
+            self._compute_mp_pa_error(pred_j3d, target_j3d, mask, ptr) * m2mm
+        )
+        self.inter_dist += self._compute_inter_dist(pred_j3d, target_j3d, ptr) * m2mm
+
+        # Compute the single person metrics
+
+        pred_j3d, target_j3d, pred_verts, target_verts = self._align_pelvis(
+            pred_j3d, target_j3d, pred_verts, target_verts
+        )
+
+        self.accel += self._compute_accel_error(pred_j3d, target_j3d).sum()
+
+        pred_j3d = pred_j3d[mask].clone()
+        target_j3d = target_j3d[mask].clone()
+        pred_verts = pred_verts[mask].clone()
+        target_verts = target_verts[mask].clone()
+
+        # self.total_samples += mask.sum()
+        # assert mask.sum() == pred_j3d.shape[0], f"{mask.sum()} != {pred_j3d.shape[0]}"
+
+        pa_pred_j3d = self._procrustes_align(pred_j3d, target_j3d)
+
+        self.pa_mpjpe += self._compute_jpe(pa_pred_j3d, target_j3d).sum() * m2mm
+        self.mpjpe += self._compute_jpe(pred_j3d, target_j3d).sum() * m2mm
+        self.pve += self._compute_jpe(pred_verts, target_verts).sum() * m2mm
+
+    def compute(self):
+        # Compute the final metric value
+
+        return {
+            "pa_mpjpe": self.pa_mpjpe / self.total_samples,
+            "mpjpe": self.mpjpe / self.total_samples,
+            "pve": self.pve / self.total_samples,
+            "inter_dist": self.inter_dist / self.total_sequences,
+            "mp_pa_mpjpe": self.mp_pa_mpjpe / self.total_sequences,
+            "accel": self.accel / self.total_samples,
+        }
+
+    def _compute_jpe(self, preds: torch.Tensor, target: torch.Tensor):
+        """
+        Compute the Joint Position Error (JPE) between the predicted and target joint positions.
+
+        Args:
+            preds (torch.Tensor): Predicted joint positions of shape (B, N, 3).
+            target (torch.Tensor): Target joint positions of shape (B, N, 3).
+
+        Returns:
+            torch.Tensor: JPE values of shape (B,).
+        """
+        return torch.sqrt(((preds - target) ** 2).sum(dim=-1)).mean(dim=-1)
+
+    def _align_pelvis(self, pred_j3d, target_j3d, pred_verts, target_verts):
+        """
+        Align the pelvis of the predicted and target joint positions.
+
+        Args:
+            pred_j3d (torch.Tensor): Predicted joint positions of shape (..., N, 3).
+            target_j3d (torch.Tensor): Target joint positions of shape (..., N, 3).
+            pred_verts (torch.Tensor): Predicted vertex positions of shape (..., V, 3).
+            target_verts (torch.Tensor): Target vertex positions of shape (..., V, 3).
+
+        Returns:
+            list[torch.Tensor]: Aligned inputs with the same shape.
+        """
+        # Compute the pelvis translation vector
+        pelvis_id = [11, 12]
+        pred_pelvis = pred_j3d[..., pelvis_id, :].mean(dim=-2, keepdim=True).clone()
+        target_pelvis = target_j3d[..., pelvis_id, :].mean(dim=-2, keepdim=True).clone()
+
+        pred_j3d -= pred_pelvis
+        target_j3d -= target_pelvis
+        pred_verts -= pred_pelvis
+        target_verts -= target_pelvis
+
+        return pred_j3d, target_j3d, pred_verts, target_verts
+
+    def _procrustes_align(self, pred_j3d, target_j3d):
+        """
+        Perform Procrustes alignment on the predicted and target joint positions.
+
+        Args:
+            pred_j3d (torch.Tensor): Predicted joint positions of shape (B, N, 3).
+            target_j3d (torch.Tensor): Target joint positions of shape (B, N, 3).
+
+        Returns:
+            torch.Tensor: Aligned predicted joint positions.
+        """
+        transposed = False
+        if pred_j3d.shape[0] != 3 and pred_j3d.shape[0] != 2:
+            pred_j3d = pred_j3d.permute(0, 2, 1)
+            target_j3d = target_j3d.permute(0, 2, 1)
+            transposed = True
+        assert target_j3d.shape[1] == pred_j3d.shape[1]
+
+        # 1. Remove mean.
+        pred_mean = pred_j3d.mean(dim=-1, keepdim=True)
+        target_mean = target_j3d.mean(dim=-1, keepdim=True)
+        center_pred = pred_j3d - pred_mean
+        center_target = target_j3d - target_mean
+
+        # 2. Compute variance of X1 used for scale.
+        center_variance = torch.sum(center_pred**2, dim=1).sum(dim=1)
+
+        # 3. The outer product of the centered preds and targets.
+        K = center_pred.bmm(center_target.permute(0, 2, 1))
+
+        # 4. Solution that Maximizes trace(R'K) is R=U*V', where U, V are
+        # singular vectors of K.
+        U, s, V = torch.svd(K)
+
+        # Construct Z that fixes the orientation of R to get det(R)=1.
+        Z = torch.eye(U.shape[1], device=pred_j3d.device).unsqueeze(0)
+        Z = Z.repeat(U.shape[0], 1, 1)
+        Z[:, -1, -1] *= torch.sign(torch.det(U.bmm(V.permute(0, 2, 1))))
+
+        # Construct R.
+        R = V.bmm(Z.bmm(U.permute(0, 2, 1)))
+
+        # 5. Recover scale.
+        scale = (
+            torch.cat([torch.trace(x).unsqueeze(0) for x in R.bmm(K)]) / center_variance
+        )
+
+        # 6. Recover translation.
+        t = target_mean - (scale.unsqueeze(-1).unsqueeze(-1) * (R.bmm(pred_mean)))
+
+        # 7. Error:
+        pred_j3d_aligned = scale.unsqueeze(-1).unsqueeze(-1) * R.bmm(pred_j3d) + t
+
+        if transposed:
+            pred_j3d_aligned = pred_j3d_aligned.permute(0, 2, 1)
+
+        return pred_j3d_aligned
+
+    def _compute_accel_error(
+        self,
+        pred_j3d: torch.Tensor,
+        target_j3d: torch.Tensor,
+        fps: int = 30,
+    ):
+        """
+        Use [i-1, i, i+1] to compute acc at frame_i. The acceleration error:
+            1/(n-2) \sum_{i=1}^{n-1} X_{i-1} - 2X_i + X_{i+1}
+        Note that for each frame that is not visible, three entries(-1, 0, +1) in the
+        acceleration error will be zero'd out.
+        Args:
+            joints_gt : (F, J, 3)
+            joints_pred : (F, J, 3)
+            valid_mask : (F)
+        Returns:
+            error_accel (F-2) when valid_mask is None, else (F'), F' <= F-2
+        """
+        # (F, J, 3) -> (F-2) per-joint
+        accel_gt = target_j3d[:, :-2] - 2 * target_j3d[:, 1:-1] + target_j3d[:, 2:]
+        accel_pred = pred_j3d[:, :-2] - 2 * pred_j3d[:, 1:-1] + pred_j3d[:, 2:]
+        normed = torch.linalg.norm(accel_pred - accel_gt, dim=-1).mean(dim=-1)
+
+        if fps is not None:
+            normed = normed * fps**2
+
+        # invis = ~torch.ones_like(normed, dtype=torch.bool)
+        # invis1 = torch.roll(invis, -1)
+        # invis2 = torch.roll(invis, -2)
+        # new_invis = torch.logical_or(invis, torch.logical_or(invis1, invis2))[:-2]
+        # new_vis = torch.logical_not(new_invis)
+        # if new_vis.sum() == 0:
+        #     print("Warning!!! no valid acceleration error to compute.")
+
+        return normed
+
+    def _compute_inter_dist(
+        self, pred_j3d: torch.Tensor, target_j3d: torch.Tensor, ptr: torch.Tensor
+    ):
+        mean_dist = 0.0
+        n_seq = ptr.shape[0] - 1
+
+        for i in range(n_seq):
+            start = ptr[i].item()
+            end = ptr[i + 1].item()
+
+            # Select only people from the current sequence
+            pred_joints = pred_j3d[start:end]
+            gt_joints = target_j3d[start:end]
+
+            gt_root = gt_joints[..., [11, 12], :].mean(-2, keepdim=True)
+            pred_root = pred_joints[..., [11, 12], :].mean(-2, keepdim=True)
+
+            gt_root_position = rearrange(gt_root, "p l ... -> l p ...")
+            gt_root_distance = gt_root_position.unsqueeze(
+                1
+            ) - gt_root_position.unsqueeze(2)
+            gt_root_distance = torch.linalg.vector_norm(gt_root_distance, dim=-1)
+
+            pred_root_position = rearrange(pred_root, "p l ... -> l p ...")
+            pred_root_distance = pred_root_position.unsqueeze(
+                1
+            ) - pred_root_position.unsqueeze(2)
+            pred_root_distance = torch.linalg.vector_norm(pred_root_distance, dim=-1)
+
+            mean_dist += (gt_root_distance - pred_root_distance).abs().mean()
+
+        return mean_dist
+
+    def _compute_mp_pa_error(
+        self,
+        pred: torch.Tensor,
+        gt: torch.Tensor,
+        mask: torch.Tensor,
+        ptr: torch.Tensor,
+    ):
+        """
+        Compute the Multi-Person Procrustes Alignment Mean Per Joint Projection Error (MP-PA-MPJPE).
+
+        Args:
+            preds (torch.Tensor): Predicted joint positions of shape (P, 3, 3).
+            gt (torch.Tensor): Target joint positions of shape (P, L, 3).
+
+        Returns:
+            tuple: MP-PA-MPJPE values.
+        """
+
+        mp_pa_mpjpe = 0.0
+        n_seq = ptr.shape[0] - 1
+
+        for i in range(n_seq):
+            start = ptr[i].item()
+            end = ptr[i + 1].item()
+
+            # Select only people from the current sequence
+            pred_seq = pred[start:end]
+            gt_seq = gt[start:end]
+
+            # Rearrange so the procustres applies over all the people's joints in the same frame
+            P, L, C, J, V = pred_seq.shape
+            pred_seq = rearrange(
+                pred_seq, "p l c j v -> (l c) (p j) v", p=P, j=J, v=V, c=C
+            )
+            gt_seq = rearrange(gt_seq, "p l c j v -> (l c) (p j) v", p=P, j=J, v=V, c=C)
+            # TODO: Apply masking
+
+            # Compute MP-PA-MPJPE
+            pa_pred_joints = self._procrustes_align(pred_seq, gt_seq)
+            mp_pa_mpjpe += self._compute_jpe(pa_pred_joints, gt_seq).mean()
+
+        return mp_pa_mpjpe
+
+
+class MuPoTSMetric(Metric):
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.MUPOTS_MASK = torch.tensor(
+            [1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], dtype=torch.bool
+        )
+
+        # Initialize the metric state
+        self.add_state("pa_mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("mp_pa_mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("inter_dist", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("accel", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("total_samples", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("accel_samples", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("total_sequences", default=torch.tensor(0), dist_reduce_fx="sum")
+
+    def update(
+        self,
+        pred_joints: torch.Tensor,
+        gt_joints: torch.Tensor,
+        ptr: torch.Tensor,
+    ):
+        m2mm = 1e3  # Convert meters to millimeters
+
+        self.total_samples += pred_joints.shape[0] * pred_joints.shape[1]  # P * L
+        self.total_sequences += ptr.shape[0] - 1
+
+        # Remove eyes/ears joints that are not present in MuPoTS
+        pred_joints = pred_joints[..., self.MUPOTS_MASK, :]
+        gt_joints = gt_joints[..., self.MUPOTS_MASK, :] / 1000  # Convert to meters
+
+        # Multi-Person metrics
+        self.mp_pa_mpjpe += (
+            self._compute_mp_pa_error(pred_joints, gt_joints, ptr) * m2mm
+        )
+        self.inter_dist += self._compute_inter_dist(pred_joints, gt_joints, ptr) * m2mm
+
+        # Align pelvis to compute Single-Person metrics
+        pred_joints, gt_joints = self._align_pelvis(pred_joints, gt_joints)
+
+        self.accel += self._compute_accel_error(pred_joints, gt_joints).sum()
+
+        pred_joints = rearrange(pred_joints, "p l j v -> (p l) j v")
+        gt_joints = rearrange(gt_joints, "p l j v -> (p l) j v")
+
+        pa_pred_joints = self._procrustes_align(pred_joints, gt_joints)
+        self.pa_mpjpe += self._compute_jpe(pa_pred_joints, gt_joints).sum() * m2mm
+        self.mpjpe += self._compute_jpe(pred_joints, gt_joints).sum() * m2mm
+
+    def compute(self):
+        # Compute the final metric value
+
+        return {
+            "pa_mpjpe": self.pa_mpjpe / self.total_samples,
+            "mpjpe": self.mpjpe / self.total_samples,
+            "inter_dist": self.inter_dist / self.total_sequences,
+            "mp_pa_mpjpe": self.mp_pa_mpjpe / self.total_sequences,
+            "accel": self.accel / self.total_samples,
+        }
+
+    def _compute_jpe(self, preds: torch.Tensor, target: torch.Tensor):
+        """
+        Compute the Joint Position Error (JPE) between the predicted and target joint positions.
+
+        Args:
+            preds (torch.Tensor): Predicted joint positions of shape (B, N, 3).
+            target (torch.Tensor): Target joint positions of shape (B, N, 3).
+
+        Returns:
+            torch.Tensor: JPE values of shape (B,).
+        """
+        return torch.sqrt(((preds - target) ** 2).sum(dim=-1)).mean(dim=-1)
+
+    def _align_pelvis(self, pred_j3d, target_j3d):
+        """
+        Align the pelvis of the predicted and target joint positions.
+
+        Args:
+            pred_j3d (torch.Tensor): Predicted joint positions of shape (..., N, 3).
+            target_j3d (torch.Tensor): Target joint positions of shape (..., N, 3).
+
+        Returns:
+            list[torch.Tensor]: Aligned inputs with the same shape.
+        """
+        # Compute the pelvis translation vector
+        pelvis_id = [7, 8]
+        pred_pelvis = pred_j3d[..., pelvis_id, :].mean(dim=-2, keepdim=True).clone()
+        target_pelvis = target_j3d[..., pelvis_id, :].mean(dim=-2, keepdim=True).clone()
+
+        pred_j3d -= pred_pelvis
+        target_j3d -= target_pelvis
+
+        return pred_j3d, target_j3d
+
+    def _procrustes_align(self, pred_j3d, target_j3d):
+        """
+        Perform Procrustes alignment on the predicted and target joint positions.
+
+        Args:
+            pred_j3d (torch.Tensor): Predicted joint positions of shape (B, N, 3).
+            target_j3d (torch.Tensor): Target joint positions of shape (B, N, 3).
+
+        Returns:
+            torch.Tensor: Aligned predicted joint positions.
+        """
+        transposed = False
+        if pred_j3d.shape[0] != 3 and pred_j3d.shape[0] != 2:
+            pred_j3d = pred_j3d.permute(0, 2, 1)
+            target_j3d = target_j3d.permute(0, 2, 1)
+            transposed = True
+        assert target_j3d.shape[1] == pred_j3d.shape[1]
+
+        # 1. Remove mean.
+        pred_mean = pred_j3d.mean(dim=-1, keepdim=True)
+        target_mean = target_j3d.mean(dim=-1, keepdim=True)
+        center_pred = pred_j3d - pred_mean
+        center_target = target_j3d - target_mean
+
+        # 2. Compute variance of X1 used for scale.
+        center_variance = torch.sum(center_pred**2, dim=1).sum(dim=1)
+
+        # 3. The outer product of the centered preds and targets.
+        K = center_pred.bmm(center_target.permute(0, 2, 1))
+
+        # 4. Solution that Maximizes trace(R'K) is R=U*V', where U, V are
+        # singular vectors of K.
+        U, s, V = torch.svd(K)
+
+        # Construct Z that fixes the orientation of R to get det(R)=1.
+        Z = torch.eye(U.shape[1], device=pred_j3d.device).unsqueeze(0)
+        Z = Z.repeat(U.shape[0], 1, 1)
+        Z[:, -1, -1] *= torch.sign(torch.det(U.bmm(V.permute(0, 2, 1))))
+
+        # Construct R.
+        R = V.bmm(Z.bmm(U.permute(0, 2, 1)))
+
+        # 5. Recover scale.
+        scale = (
+            torch.cat([torch.trace(x).unsqueeze(0) for x in R.bmm(K)]) / center_variance
+        )
+
+        # 6. Recover translation.
+        t = target_mean - (scale.unsqueeze(-1).unsqueeze(-1) * (R.bmm(pred_mean)))
+
+        # 7. Error:
+        pred_j3d_aligned = scale.unsqueeze(-1).unsqueeze(-1) * R.bmm(pred_j3d) + t
+
+        if transposed:
+            pred_j3d_aligned = pred_j3d_aligned.permute(0, 2, 1)
+
+        return pred_j3d_aligned
+
+    def _compute_accel_error(
+        self,
+        pred_j3d: torch.Tensor,
+        target_j3d: torch.Tensor,
+        fps: int = 30,
+    ):
+        """
+        Use [i-1, i, i+1] to compute acc at frame_i. The acceleration error:
+            1/(n-2) \sum_{i=1}^{n-1} X_{i-1} - 2X_i + X_{i+1}
+        Note that for each frame that is not visible, three entries(-1, 0, +1) in the
+        acceleration error will be zero'd out.
+        Args:
+            joints_gt : (F, J, 3)
+            joints_pred : (F, J, 3)
+            valid_mask : (F)
+        Returns:
+            error_accel (F-2) when valid_mask is None, else (F'), F' <= F-2
+        """
+        # (F, J, 3) -> (F-2) per-joint
+        accel_gt = target_j3d[:, :-2] - 2 * target_j3d[:, 1:-1] + target_j3d[:, 2:]
+        accel_pred = pred_j3d[:, :-2] - 2 * pred_j3d[:, 1:-1] + pred_j3d[:, 2:]
+        normed = torch.linalg.norm(accel_pred - accel_gt, dim=-1).mean(dim=-1)
+
+        if fps is not None:
+            normed = normed * fps**2
+
+        # invis = ~torch.ones_like(normed, dtype=torch.bool)
+        # invis1 = torch.roll(invis, -1)
+        # invis2 = torch.roll(invis, -2)
+        # new_invis = torch.logical_or(invis, torch.logical_or(invis1, invis2))[:-2]
+        # new_vis = torch.logical_not(new_invis)
+        # if new_vis.sum() == 0:
+        #     print("Warning!!! no valid acceleration error to compute.")
+
+        return normed
+
+    def _compute_inter_dist(
+        self, pred_j3d: torch.Tensor, target_j3d: torch.Tensor, ptr: torch.Tensor
+    ):
+        mean_dist = 0.0
+        n_seq = ptr.shape[0] - 1
+
+        for i in range(n_seq):
+            start = ptr[i].item()
+            end = ptr[i + 1].item()
+
+            # Select only people from the current sequence
+            pred_joints = pred_j3d[start:end]
+            gt_joints = target_j3d[start:end]
+
+            gt_root = gt_joints[..., [7, 8], :].mean(-2, keepdim=True)
+            pred_root = pred_joints[..., [7, 8], :].mean(-2, keepdim=True)
+
+            gt_root_position = rearrange(gt_root, "p l ... -> l p ...")
+            gt_root_distance = gt_root_position.unsqueeze(
+                1
+            ) - gt_root_position.unsqueeze(2)
+            gt_root_distance = torch.linalg.vector_norm(gt_root_distance, dim=-1)
+
+            pred_root_position = rearrange(pred_root, "p l ... -> l p ...")
+            pred_root_distance = pred_root_position.unsqueeze(
+                1
+            ) - pred_root_position.unsqueeze(2)
+            pred_root_distance = torch.linalg.vector_norm(pred_root_distance, dim=-1)
+
+            mean_dist += (gt_root_distance - pred_root_distance).abs().mean()
+
+        return mean_dist
+
+    def _compute_mp_pa_error(
+        self,
+        pred: torch.Tensor,
+        gt: torch.Tensor,
+        ptr: torch.Tensor,
+    ):
+        """
+        Compute the Multi-Person Procrustes Alignment Mean Per Joint Projection Error (MP-PA-MPJPE).
+
+        Args:
+            preds (torch.Tensor): Predicted joint positions of shape (P, 3, 3).
+            gt (torch.Tensor): Target joint positions of shape (P, L, 3).
+
+        Returns:
+            tuple: MP-PA-MPJPE values.
+        """
+
+        mp_pa_mpjpe = 0.0
+        n_seq = ptr.shape[0] - 1
+
+        for i in range(n_seq):
+            start = ptr[i].item()
+            end = ptr[i + 1].item()
+
+            # Select only people from the current sequence
+            pred_seq = pred[start:end]
+            gt_seq = gt[start:end]
+
+            # Rearrange so the procustres applies over all the people's joints in the same frame
+            P, L, C, J, V = pred_seq.shape
+            pred_seq = rearrange(
+                pred_seq, "p l c j v -> l c (p j) v", p=P, j=J, v=V, c=C
+            )
+            gt_seq = rearrange(gt_seq, "p l c j v -> l c (p j) v", p=P, j=J, v=V, c=C)
+
+            # TODO: Apply masking
+
+            # Compute MP-PA-MPJPE
+            pa_pred_joints = self._procrustes_align(pred_seq, gt_seq)
+            mp_pa_mpjpe += self._compute_jpe(pa_pred_joints, gt_seq).mean()
+
+        return mp_pa_mpjpe
