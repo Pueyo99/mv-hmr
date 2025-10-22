@@ -97,6 +97,7 @@ class CHI3Dataset(Dataset):
             .reshape(1, 1, C, 3, 3)
             .expand(P, length, -1, -1, -1)
         )
+        extrinsics = extrinsics.reshape(1, 1, C, 3, 4).expand(P, length, -1, -1, -1)
 
         data = Data(
             num_nodes=P,

@@ -55,7 +55,7 @@ class Trainer:
         self.val_loader = val_loader
         self.simple_loss = losses["simple"]
         self.incam_loss = losses["incam"]
-        self.global_loss = losses["global"]
+        self.world_loss = losses["world"]
         self.inter_dist_loss = losses["inter_dist"]
         self.smplx = smplx
         self.normalizer = normalizer
@@ -280,9 +280,7 @@ class Trainer:
         return batch, f_condition
 
     def _compute_loss(self, inputs: dict, outputs: dict) -> tuple:
-        targets = self.normalizer.normalize(
-            inputs["smpl_params_c"], inputs["smpl_params_w"], inputs["R_c2gv"]
-        )
+        targets = self.normalizer.normalize(inputs["smpl_params_c"])
         preds = (
             outputs["model_output"]["pred_pose"],
             outputs["model_output"]["pred_betas"],
@@ -291,17 +289,23 @@ class Trainer:
 
         simple_loss = self.simple_loss(targets, preds, mask)
         incam_loss, incam_loss_dict = self.incam_loss(inputs, outputs)
-        # global_loss, global_loss_dict = self.global_loss(inputs, outputs)
         inter_dist_loss = self.inter_dist_loss(
             preds=outputs["pred_smpl_params_incam"],
             targets=inputs["smpl_params_c"],
             ptr=inputs["ptr"],
         )
+        verts_w_loss, joints_w_loss = self.world_loss(
+            outputs["pred_smpl_params_incam"],
+            inputs["smpl_params_w"],
+            inputs["extrinsics"],
+        )
 
-        loss = simple_loss + incam_loss + inter_dist_loss
+        loss = simple_loss + incam_loss + inter_dist_loss + verts_w_loss + joints_w_loss
         loss_dict = incam_loss_dict
         loss_dict["simple"] = simple_loss
         loss_dict["inter_dist"] = inter_dist_loss
+        loss_dict["verts_w"] = verts_w_loss
+        loss_dict["joints_w"] = joints_w_loss
 
         return loss, loss_dict
 
@@ -319,7 +323,7 @@ class Trainer:
         if self.accelerator.is_main_process:
             checkpoint_path = os.path.join(output_dir, "checkpoints", checkpoint_name)
             os.makedirs(checkpoint_path, exist_ok=True)
-            self.accelerator.save_state(checkpoint_path)
+            self.accelerator.save_state(checkpoint_path, safe_serialization=False)
 
             # Save additional training state if provided
             if training_state is not None:

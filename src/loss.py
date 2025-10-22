@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from einops import rearrange
+from einops import einsum, rearrange
 
 from src.utils.geo import get_a_pred_cam, rollout_local_transl_vel
 from src.utils.postprocess import get_static_joint_mask
@@ -273,3 +273,38 @@ class InterDistanceLoss(nn.Module):
             loss += (gt_root_distance - pred_root_distance).abs().mean()
 
         return (loss / n_seq) * self.weight
+
+
+class WorldLoss(nn.Module):
+    def __init__(self, weight: float, smplx: nn.Module):
+        super().__init__()
+        self.weight = weight
+        self.smplx = smplx
+
+    # TODO: verify the correctness
+    def forward(self, preds_c: dict, targets_w: dict, extrinsics: torch.Tensor):
+        # (P, L, C, V/J, 3)
+        pred_verts_c, pred_joints_c = self.smplx(**preds_c)
+        # (P, L, V/J, 3)
+        gt_verts_w, gt_joints_w = self.smplx(**targets_w)
+
+        # Get transformation from camera to world
+        R_c2w = extrinsics[..., :3, :3].mT  # (P, L, C, 3, 3)
+        t_c2w = -einsum(R_c2w, extrinsics[..., :3, 3], "... i j, ... j -> ... i")
+        t = t_c2w.unsqueeze(-2)  # (P, L, C, 1, 3)
+
+        pred_verts_w = einsum(R_c2w, pred_verts_c, "... i j, ... v j -> ... v i") + t
+        pred_joints_w = einsum(R_c2w, pred_joints_c, "... i j, ... v j -> ... v i") + t
+
+        # Expand GT to match Camera dimensions
+        gt_verts_w = gt_verts_w.unsqueeze(2).expand_as(pred_verts_w)
+        gt_joints_w = gt_joints_w.unsqueeze(2).expand_as(pred_joints_w)
+
+        verts_loss = (
+            F.mse_loss(pred_verts_w, gt_verts_w, reduction="mean") * self.weight
+        )
+        joints_loss = (
+            F.mse_loss(pred_joints_w, gt_joints_w, reduction="mean") * self.weight
+        )
+
+        return verts_loss, joints_loss
