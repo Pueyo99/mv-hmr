@@ -2,6 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import einsum, rearrange
+from pytorch3d.transforms import (
+    axis_angle_to_matrix,
+)
 
 from src.utils.geo import get_a_pred_cam, rollout_local_transl_vel
 from src.utils.postprocess import get_static_joint_mask
@@ -276,9 +279,9 @@ class InterDistanceLoss(nn.Module):
 
 
 class WorldLoss(nn.Module):
-    def __init__(self, weight: float, smplx: nn.Module):
+    def __init__(self, weights: dict, smplx: nn.Module):
         super().__init__()
-        self.weight = weight
+        self.weights = weights
         self.smplx = smplx
 
     # TODO: verify the correctness
@@ -301,10 +304,32 @@ class WorldLoss(nn.Module):
         gt_joints_w = gt_joints_w.unsqueeze(2).expand_as(pred_joints_w)
 
         verts_loss = (
-            F.mse_loss(pred_verts_w, gt_verts_w, reduction="mean") * self.weight
+            F.mse_loss(pred_verts_w, gt_verts_w, reduction="mean")
+            * self.weights["verts_w"]
         )
         joints_loss = (
-            F.mse_loss(pred_joints_w, gt_joints_w, reduction="mean") * self.weight
+            F.mse_loss(pred_joints_w, gt_joints_w, reduction="mean")
+            * self.weights["joints_w"]
         )
 
-        return verts_loss, joints_loss
+        # Convert predicted global orientation to world
+        pred_orient_c = axis_angle_to_matrix(preds_c["global_orient"])
+        pred_orient_w = einsum(R_c2w, pred_orient_c, "... i j, ... j k -> ... i k")
+
+        # Compute MSE over the matyrices
+        gt_orient_w = axis_angle_to_matrix(targets_w["global_orient"])  # (P, L, 3, 3)
+        gt_orient_w = gt_orient_w.unsqueeze(2).expand_as(pred_orient_w)
+
+        orient_loss = (
+            F.mse_loss(pred_orient_w, gt_orient_w, reduction="mean")
+            * self.weights["global_orient_w"]
+        )
+
+        loss = verts_loss + joints_loss + orient_loss
+        loss_dict = {
+            "verts_w": verts_loss,
+            "joints_w": joints_loss,
+            "global_orient_w": orient_loss,
+        }
+
+        return loss, loss_dict
