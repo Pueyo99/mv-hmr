@@ -116,8 +116,13 @@ def evaluate_and_save(
             "obs": obs,
             "f_cliffcam": compute_cliff_bbx(batch["bbx_xys"], batch["intrinsics"]),
             "f_imgseq": batch["imgfeat"],
-            "edge_index": batch.edge_index,
+            "E": batch["extrinsics"],
+            "K": batch["intrinsics"],
+            "img_size": batch["img_size"],
         }
+
+        for k, v in model_input.items():
+            print(k, v.shape)
 
         # Forward pass
         model_output = model(**model_input)

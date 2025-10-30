@@ -5,7 +5,7 @@ import torch.nn as nn
 from einops import einsum
 from timm.models.vision_transformer import Mlp
 
-from src.models.rope import ROPE
+from src.models.encoding.rope import ROPE
 
 
 class RoPEAttention(nn.Module):

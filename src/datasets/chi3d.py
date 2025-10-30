@@ -75,6 +75,7 @@ class CHI3Dataset(Dataset):
         frame_generator = sv.get_video_frames_generator(video_paths[0])
         frame = next(frame_generator)
         img_height, img_width = frame.shape[:2]
+        assert img_height > 0 and img_width > 0, "Invalid image resolution."
 
         bbx_xys, bbx_xyxy = kps_to_bbx(
             joints_2d, (img_height, img_width), enlargement_factor=1.2
@@ -99,6 +100,12 @@ class CHI3Dataset(Dataset):
         )
         extrinsics = extrinsics.reshape(1, 1, C, 3, 4).expand(P, length, -1, -1, -1)
 
+        img_size = (
+            torch.tensor([img_width, img_height], dtype=torch.float32)
+            .reshape(1, 1, 1, 2)
+            .expand(P, length, C, -1)
+        )
+
         data = Data(
             num_nodes=P,
             sequence_name=sequence_name,
@@ -115,6 +122,7 @@ class CHI3Dataset(Dataset):
             imgfeat=imgfeat,
             mask=mask,
             R_c2gv=R_c2gv,
+            img_size=img_size,
         )
 
         return data
@@ -196,7 +204,7 @@ class CHI3Dataset(Dataset):
 
         verts = smplx_c_to_verts(smplx_input)
         faces = torch.load(
-            "/home/usuaris/imatge/jorge.pueyo/mv-stam/src/utils/files/smpl_faces.pt"
+            "/home/usuaris/imatge/jorge.pueyo/mv-hmr/src/utils/files/smpl_faces.pt"
         )
 
         # Obtain background frames

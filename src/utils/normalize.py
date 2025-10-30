@@ -23,8 +23,6 @@ class Normalizer:
     def normalize(
         self,
         smpl_params_c: dict,
-        smpl_params_w: dict,
-        R_c2gv: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Normalizes the SMPL parameters and camera rotation to a standard format.
@@ -44,43 +42,28 @@ class Normalizer:
             -2
         )  # (P, L, C, J*6)
 
-        global_orient_c = axis_angle_to_matrix(smpl_params_c["global_orient"])
-        global_orient_gv = R_c2gv @ global_orient_c  # (P, L, C, 3, 3)
-
-        global_orient_c = matrix_to_rotation_6d(global_orient_c)  # (P, L, C, 6)
-        global_orient_gv = matrix_to_rotation_6d(global_orient_gv)  # (P, L, C, 6)
-
-        betas = smpl_params_c["betas"]
-
-        # Compute local translational velocity
-        local_transl_vel = (
-            get_local_transl_vel(
-                smpl_params_w["transl"], smpl_params_w["global_orient"]
-            )
-            .reshape(P, L, 1, -1)
-            .expand(-1, -1, C, -1)
+        # Global orientation in 6D rotation
+        global_orient_c = matrix_to_rotation_6d(
+            axis_angle_to_matrix(smpl_params_c["global_orient"])
         )
 
+        betas = smpl_params_c["betas"]
         # Finally apply normalization
 
         params = {
             "body_pose": body_pose,
             "betas": betas,
             "global_orient_c": global_orient_c,
-            "global_orient_gv": global_orient_gv,
-            "local_transl_vel": local_transl_vel,
         }
 
         for k, v in params.items():
             params[k] = (v - self.stats[k]["mean"]) / self.stats[k]["std"]
 
-        # Create pose as a concat of body_pose, global_orient_c, global_orient_gv, and local_transl_vel
+        # Create pose as a body_pose and global_orient
         pose = torch.cat(
             [
                 params["body_pose"],
                 params["global_orient_c"],
-                params["global_orient_gv"],
-                params["local_transl_vel"],
             ],
             dim=-1,
         )
@@ -93,7 +76,7 @@ class Normalizer:
         Accepts pose in 6D rotation format, returns it in axis-angle format.
 
         Args:
-            pose (torch.Tensor): Normalized pose parameters of dimension (B, L, C).
+            pose (torch.Tensor): Normalized pose parameters of dimension (P, L, C, (J+1)*6).
             betas (torch.Tensor): Normalized shape parameters of dimension (B, L, 10).
         Returns:
             dict: Denormalized pose and shape parameters.
@@ -110,14 +93,7 @@ class Normalizer:
             pose[..., 126:132] * self.stats["global_orient_c"]["std"]
             + self.stats["global_orient_c"]["mean"]
         )
-        global_orient_gv = (
-            pose[..., 132:138] * self.stats["global_orient_gv"]["std"]
-            + self.stats["global_orient_gv"]["mean"]
-        )
-        local_transl_vel = (
-            pose[..., 138:141] * self.stats["local_transl_vel"]["std"]
-            + self.stats["local_transl_vel"]["mean"]
-        )
+
         betas = betas * self.stats["betas"]["std"] + self.stats["betas"]["mean"]
 
         body_pose = matrix_to_axis_angle(
@@ -125,12 +101,9 @@ class Normalizer:
         ).flatten(-2)  # (P, L, C, J*3)
 
         global_orient_c = matrix_to_axis_angle(rotation_6d_to_matrix(global_orient_c))
-        global_orient_gv = matrix_to_axis_angle(rotation_6d_to_matrix(global_orient_gv))
 
         return {
             "body_pose": body_pose,
             "global_orient": global_orient_c,
-            "global_orient_gv": global_orient_gv,
-            "local_transl_vel": local_transl_vel,
             "betas": betas,
         }

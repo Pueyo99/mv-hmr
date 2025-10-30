@@ -15,7 +15,7 @@ from schedulefree import AdamWScheduleFree
 from torch_geometric.loader import DataLoader
 
 from src.datasets import CHI3Dataset
-from src.loss import GlobalLoss, InCamLoss, InterDistanceLoss, SimpleLoss
+from src.loss import InCamLoss, InterDistanceLoss, SimpleLoss, WorldLoss
 from src.metrics import SMPLMetric
 from src.models.stam import MultiGVHMR
 from src.trainer import Trainer
@@ -123,7 +123,7 @@ def build_losses(cfg: DictConfig, smplx) -> Dict[str, Any]:
     return {
         "simple": SimpleLoss(weight=1.0),
         "incam": InCamLoss(cfg.weights, smplx),
-        "global": GlobalLoss(cfg.weights, smplx),
+        "world": WorldLoss(cfg.weights, smplx),
         "inter_dist": InterDistanceLoss(cfg.weights.iprd, smplx=smplx),
     }
 
@@ -185,9 +185,13 @@ def main(cfg: DictConfig) -> None:
 
     # Initialize accelerator
     log.info("Initializing accelerator...")
-    accelerator = Accelerator(gradient_accumulation_steps=cfg.train.grad_acc_steps)
+    accelerator = Accelerator(
+        gradient_accumulation_steps=cfg.train.grad_acc_steps,
+        mixed_precision="fp16",  # Enable automatic mixed precision training
+    )
     accelerate_set_seed(cfg.train.seed)
     device = accelerator.device
+    log.info(f"Using mixed precision: {accelerator.mixed_precision}")
 
     # Initialize wandb if enabled
     if cfg.wandb.enabled and accelerator.is_main_process:

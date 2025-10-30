@@ -7,12 +7,12 @@ from einops import rearrange, repeat
 from timm.models.vision_transformer import Mlp
 
 from src.models.aggregate import (
-    BetaAggregationAttention,
-    BetaAggregationMeanPooling,
-    BetaAggregationRNN,
+    BetasBiLSTMAggregation,
+    MeanAggregation,
+    PoseBiLSTMAggregation,
 )
-from src.models.encoder import EncoderRoPEBlock
 from src.models.spatial_attn import SpatialAttention
+from src.models.temporal_attn import TemporalAttnBlock
 from src.utils.net import length_to_mask, zero_module
 
 
@@ -50,12 +50,11 @@ class MultiGVHMRConfig:
 
     # Basic parameters
     pose_dim: int = 126  # 126 (21J x 6D)
-    glob_dim: int = (
-        15  # 6 (Global Orient Camera) + 6 (Global Orient GV) + 3 (Transl Vel)
-    )
+    orient_dim: int = 6  # Global orientation 6D
     betas_dim: int = 10
     latent_dim: int = 512
-    max_len: int = 120
+    # FIXME: error when L > max_len, set to a high value for now
+    max_len: int = 10000
     attention_type: Literal["sequential", "paralel"] = "sequential"
 
     # Input dimensions
@@ -81,9 +80,10 @@ class MultiGVHMRConfig:
     dropout: float = 0.1
 
     # Beta aggregation options
-    betas_avg: Literal["mean", "bilstm", "rnn_meanpool", "rnn_attn"] = "rnn"
-    betas_agg_hidden_dim: int = 64  # Hidden dimension for aggregation RNN models
-    betas_agg_num_layers: int = 2  # Number of layers for aggregation RNN models
+    betas_agg: Literal["mean", "bilstm"] = "mean"
+    pose_agg: Literal["mean", "bilstm"] = "mean"
+    agg_hidden_dim: int = 64  # Hidden dimension for aggregation RNN models
+    agg_num_layers: int = 2  # Number of layers for aggregation RNN models
 
 
 class MultiGVHMR(nn.Module):
@@ -119,7 +119,7 @@ class MultiGVHMR(nn.Module):
         if self.cfg.temporal_layers > 0:
             self.temporal_attn = nn.ModuleList(
                 [
-                    EncoderRoPEBlock(
+                    TemporalAttnBlock(
                         self.cfg.latent_dim,
                         self.cfg.num_heads,
                         mlp_ratio=self.cfg.mlp_ratio,
@@ -147,31 +147,47 @@ class MultiGVHMR(nn.Module):
         # Output heads
         self.pose_head = Mlp(self.cfg.latent_dim, out_features=self.cfg.pose_dim)
 
-        self.glob_head = Mlp(self.cfg.latent_dim, out_features=self.cfg.glob_dim)
+        self.orient_head = Mlp(self.cfg.latent_dim, out_features=self.cfg.orient_dim)
 
-        self.betas_head = Mlp(self.cfg.latent_dim, out_features=self.cfg.betas_dim)
-
-        # Beta aggregation models
-        if self.cfg.betas_avg == "bilstm":
+        # Beta aggregation methods
+        if self.cfg.betas_agg == "bilstm":
             # Bidirectional LSTM aggregation (processes all L*C observations)
-            self.betas_agg = BetaAggregationRNN(
-                input_dim=self.cfg.betas_dim,
-                hidden_dim=self.cfg.betas_agg_hidden_dim,
-                num_layers=self.cfg.betas_agg_num_layers,
+            self.betas_head = BetasBiLSTMAggregation(
+                input_dim=self.cfg.latent_dim,
+                hidden_dim=self.cfg.agg_hidden_dim,
+                output_dim=self.cfg.betas_dim,
+                num_layers=self.cfg.agg_num_layers,
             )
-        elif self.cfg.betas_avg == "rnn_meanpool":
-            # Mean pooling + LSTM aggregation (averages over cameras first)
-            self.betas_agg = BetaAggregationMeanPooling(
-                input_dim=self.cfg.betas_dim,
-                hidden_dim=self.cfg.betas_agg_hidden_dim,
-                num_layers=self.cfg.betas_agg_num_layers,
+        elif self.cfg.betas_agg == "mean":
+            self.betas_head = MeanAggregation(
+                input_dim=self.cfg.latent_dim,
+                output_dim=self.cfg.betas_dim,
+                mean_dim=(1, 2),
+                dropout=self.cfg.dropout,
             )
-        elif self.cfg.betas_avg == "rnn_attn":
-            # Attention-based aggregation (learns which frames/views are reliable)
-            self.betas_agg = BetaAggregationAttention(
-                input_dim=self.cfg.betas_dim,
-                hidden_dim=self.cfg.betas_agg_hidden_dim,
-                num_layers=self.cfg.betas_agg_num_layers,
+        else:
+            raise ValueError(
+                f"Unknown betas_agg method: {self.cfg.betas_agg}. Supported: ['mean', 'bilstm']"
+            )
+
+        # Pose aggregation methods
+        if self.cfg.pose_agg == "bilstm":
+            # Bidirectional LSTM aggregation (processes all L*C observations)
+            self.pose_head = PoseBiLSTMAggregation(
+                input_dim=self.cfg.latent_dim,
+                hidden_dim=self.cfg.agg_hidden_dim,
+                output_dim=self.cfg.pose_dim,
+                num_layers=self.cfg.agg_num_layers,
+            )
+        elif self.cfg.pose_agg == "mean":
+            self.pose_head = MeanAggregation(
+                input_dim=self.cfg.latent_dim,
+                output_dim=self.cfg.pose_dim,
+                mean_dim=(2),
+            )
+        else:
+            raise ValueError(
+                f"Unknown pose_agg method: {self.cfg.pose_agg}. Supported: ['mean', 'bilstm']"
             )
 
         if self.cfg.pred_cam_dim > 0:
@@ -185,10 +201,10 @@ class MultiGVHMR(nn.Module):
                 "pred_cam_std", torch.tensor([0.1784, 0.0956, 0.0764]), False
             )
 
-        if self.cfg.static_conf_dim > 0:
-            self.static_conf_head = Mlp(
-                self.cfg.latent_dim, out_features=self.cfg.static_conf_dim
-            )
+        # if self.cfg.static_conf_dim > 0:
+        #     self.static_conf_head = Mlp(
+        #         self.cfg.latent_dim, out_features=self.cfg.static_conf_dim
+        #     )
 
     def _build_condition_embedder(self):
         self.cliffcam_embedder = nn.Sequential(
@@ -209,6 +225,9 @@ class MultiGVHMR(nn.Module):
         f_cliffcam=None,
         f_imgseq=None,
         edge_index=None,
+        E: torch.Tensor = None,
+        K: torch.Tensor = None,
+        img_size: torch.Tensor = None,
     ):
         """
         Args:
@@ -262,12 +281,22 @@ class MultiGVHMR(nn.Module):
         else:
             attnmask = None
 
+        # Spatio-Temporal Attention
         if self.cfg.attention_type == "sequential":
             # Temporal attention
-            if self.cfg.spatial_layers > 0:
+            if self.cfg.temporal_layers > 0:
+                E = E[:, 0]
+                K = K[:, 0]
+                img_size = img_size[:, 0]
+
                 for temporal_layer in self.temporal_attn:
                     x = temporal_layer(
-                        x, attn_mask=attnmask, tgt_key_padding_mask=pmask
+                        x,
+                        E,
+                        K,
+                        img_size,
+                        attn_mask=attnmask,
+                        tgt_key_padding_mask=pmask,
                     )
 
             # Spatial attention
@@ -294,21 +323,18 @@ class MultiGVHMR(nn.Module):
 
             x = x + temporal_token + spatial_token
 
-        # Output
-        pose = self.pose_head(x)
-        glob = self.glob_head(x)
+        # Output Heads
+        orient = self.orient_head(x)
 
-        pose = torch.cat([pose, glob], dim=-1)
+        # Aggregate body pose from (P, L, C, pose_dim) to (P, L, pose_dim)
+        pose = self.pose_head(x)  # (P, L, pose_dim)
+        pose = pose.view(P, L, 1, -1).expand(-1, -1, C, -1)
 
-        betas = self.betas_head(x)
+        pose = torch.cat([pose, orient], dim=-1)
+
         # Aggregate betas from (P, L, C, betas_dim) to (P, betas_dim)
-        if self.cfg.betas_avg == "mean":
-            # Simple mean aggregation: apply betas_head then average
-            betas = betas.mean((1, 2), keepdim=True).expand(-1, L, C, -1)
-        else:
-            betas_aggregated = self.betas_agg(betas)
-            # Expand back to (P, L, C, betas_dim)
-            betas = betas_aggregated.unsqueeze(1).unsqueeze(2).expand(-1, L, C, -1)
+        betas = self.betas_head(x)
+        betas = betas.view(P, 1, 1, -1).expand(-1, L, C, -1)
 
         # Output (extra)
         pred_cam = None
@@ -318,14 +344,14 @@ class MultiGVHMR(nn.Module):
             # min_clamp s to 0.25 (prevent negative prediction)
             torch.clamp_min_(pred_cam[..., 0], 0.25)
 
-        static_conf_logits = None
-        if self.static_conf_head:
-            static_conf_logits = self.static_conf_head(x)  # (B, L, C')
+        # static_conf_logits = None
+        # if self.static_conf_head:
+        #     static_conf_logits = self.static_conf_head(x)  # (B, L, C')
 
         output = {
             "pred_pose": pose,
             "pred_betas": betas,
             "pred_cam": pred_cam,
-            "static_conf_logits": static_conf_logits,
+            # "static_conf_logits": static_conf_logits,
         }
         return output

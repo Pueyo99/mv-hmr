@@ -97,6 +97,9 @@ class Trainer:
                 model_output = self.model(
                     **f_condition,
                     edge_index=batch.edge_index,
+                    E=batch["extrinsics"],
+                    K=batch["intrinsics"],
+                    img_size=batch["img_size"],
                 )
 
                 decode_dict = self.normalizer.denormalize(
@@ -193,6 +196,9 @@ class Trainer:
                     ),
                     "f_imgseq": batch["imgfeat"],
                     "edge_index": batch.edge_index,
+                    "E": batch["extrinsics"],
+                    "K": batch["intrinsics"],
+                    "img_size": batch["img_size"],
                 }
 
                 model_output = self.model(**model_input)
@@ -294,18 +300,17 @@ class Trainer:
             targets=inputs["smpl_params_c"],
             ptr=inputs["ptr"],
         )
-        verts_w_loss, joints_w_loss = self.world_loss(
+        world_loss, world_dict = self.world_loss(
             outputs["pred_smpl_params_incam"],
             inputs["smpl_params_w"],
             inputs["extrinsics"],
         )
 
-        loss = simple_loss + incam_loss + inter_dist_loss + verts_w_loss + joints_w_loss
+        loss = simple_loss + incam_loss + inter_dist_loss + world_loss
         loss_dict = incam_loss_dict
         loss_dict["simple"] = simple_loss
         loss_dict["inter_dist"] = inter_dist_loss
-        loss_dict["verts_w"] = verts_w_loss
-        loss_dict["joints_w"] = joints_w_loss
+        loss_dict.update(world_dict)
 
         return loss, loss_dict
 
