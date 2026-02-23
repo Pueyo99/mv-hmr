@@ -14,21 +14,20 @@ wandb:
   log_weights: false
 
 experiment:
-  name: rnn_attn
-  #name: pbh_${model.attention_type}_spatialratio_${model.spatial_dim_factor}_lr_${train.optimizer.lr}_clip_${train.grad_clip}
+  name: cross_attn_6layer_chi3d
   output_dir: outputs/${experiment.name}
 
 train:
-  batch_size: 28
+  batch_size: 8  # Validation run with single sample
   num_epochs: 1000
   grad_acc_steps: 1
   optimizer: 
-    lr: 8e-4
+    lr: 1e-3  
     betas: [0.95, 0.999]
     warmup_steps: 100
     eps: 1e-5
   grad_clip: 3.0
-  num_workers: 6
+  num_workers: 8 
   checkpoint_freq: 10
   seed: 42
   resume_from: null
@@ -37,24 +36,27 @@ val:
   val_freq: 10
   batch_size: 32
   num_workers: 4
-  patience : 50
+  patience : 3
 
 model:
-  latent_dim: 512
-  attention_type: "sequential"
-  attn_mean_seq: False
-  attn_window: 2
-  temporal_layers: 12
-  spatial_layers: 0
-  spatial_dim_factor: 4.0
-  betas_avg: "rnn_attn"
+  embedding_dim: 512
+  decoder_layers: 6  # 6-layer cross-attention decoder
+  num_heads: 8
+  mlp_ratio: 4.0
+  dropout: 0.1
+  imgfeat_dim: 1024
 
 weights:
-  cr_j3d: 500.
-  transl_c: 1.
-  cr_verts: 500.
-  j2d: 1000.
-  verts2d: 1000.
-  transl_w: 1.
-  static_conf_bce: 1.
-  iprd: 1.
+  ra_joints_c: 500.
+  ra_verts_c: 500.
+  joints_2d: 0.
+  verts_2d: 0.
+  transl_c: 0.
+  transl_w: 2.
+  iprd: 0.
+  verts_w: 50.
+  joints_w: 0.
+  global_orient_w: 10.
+  global_orient_c: 10.
+  betas: 1.
+  pose: 1.

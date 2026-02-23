@@ -1,14 +1,17 @@
 from pathlib import Path
+import pickle as pkl
 from typing import Literal
 
 import supervision as sv
 import torch
+import gzip
 from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
 from src.utils.colors import PastelColors
 from src.utils.keypoints import kps_to_bbx, multicam_3d_to_2d
-from src.utils.render import MeshRenderer
+
+# from src.utils.render import MeshRenderer
 from src.utils.smplx_lite import SmplxLiteV437Coco17
 
 
@@ -19,16 +22,23 @@ class CHI3Dataset(Dataset):
         self, root: str, split: Literal["train", "val", "test"], max_len: int = 100
     ):
         self.root = Path(root)
+        self.split = split
+
+        if self.split == "test":
+            raise ValueError("Test split does not contain any GT data, only videos")
+
         self.data_dir = self.root / "preprocessed_gt"
         self.video_dir = self.root / "train"
+        self.imgfeat_dir = self.root / "imgfeat"
 
+        # Get all sequences from data directory
         self.sequences = [s.stem for s in self.data_dir.glob("*.pt")]
 
-        self.split = split
+        # 373 sequences, ~80% train, ~20% val
         if self.split == "train":
-            self.sequences = self.sequences[:-100]
-        else:
-            self.sequences = self.sequences[-100:]
+            self.sequences = self.sequences[:-74]
+        elif self.split == "val":
+            self.sequences = self.sequences[-74:]
 
         self.cameras = ["50591643", "58860488", "60457274", "65906101"]
 
@@ -42,40 +52,47 @@ class CHI3Dataset(Dataset):
         sequence_name = self.sequences[idx]
         data = torch.load(self.data_dir / f"{sequence_name}.pt")
 
-        imgfeat = torch.load(self.root / "imgfeat" / f"{sequence_name}.pt")
-        P, L, C, _ = imgfeat.shape
+        imgfeat = torch.load(self.imgfeat_dir / f"{sequence_name}.pt")
+
+        P, L, C = imgfeat.shape[:3]
 
         # Limit sequence length for train and val splits
-        length = L if self.split == "test" else self.max_len
+        length = L if self.split == "test" or L <= self.max_len else self.max_len
 
         imgfeat = imgfeat[:, :length]
 
         intrinsics = data["intrinsics"]
         extrinsics = data["extrinsics"]
 
+        # Load MHR Parameters
+        mhr_params = data["mhr_params"]
+        for k, v in mhr_params.items():
+            mhr_params[k] = v[:, :length]
+
+        # Load SMPLX Parameters
+
         smpl_params_w = {k: v[:, :length] for k, v in data["smplx_w"].items()}
         smpl_params_c = {k: v[:, :length] for k, v in data["smplx_c"].items()}
 
         # Repeat body_pose and betas for each camera -> (P, L, C, D)
         smpl_params_c["body_pose"] = (
-            smpl_params_c["body_pose"].unsqueeze(2).repeat(1, 1, C, 1)
+            smpl_params_w["body_pose"].unsqueeze(2).repeat(1, 1, C, 1)
         )
-        smpl_params_c["betas"] = smpl_params_c["betas"].unsqueeze(2).repeat(1, 1, C, 1)
+        smpl_params_c["betas"] = smpl_params_w["betas"].unsqueeze(2).repeat(1, 1, C, 1)
 
         verts_3d_c, joints_3d_c = self.bm(**smpl_params_c)
 
         joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)
 
-        # Obtain image dimensions
-        subject, action = sequence_name.replace(".json", "").split("_")
+        # Use standard CHI3D image dimensions (avoids blocking video I/O in multi-GPU training)
+        img_height, img_width = 900, 900
+
+        # Store video paths for potential future use (without reading frames)
+        subject, action = sequence_name.split("_")
         video_paths = [
             self.video_dir / subject / "videos" / camera_name / f"{action}.mp4"
             for camera_name in self.cameras
         ]
-        frame_generator = sv.get_video_frames_generator(video_paths[0])
-        frame = next(frame_generator)
-        img_height, img_width = frame.shape[:2]
-        assert img_height > 0 and img_width > 0, "Invalid image resolution."
 
         bbx_xys, bbx_xyxy = kps_to_bbx(
             joints_2d, (img_height, img_width), enlargement_factor=1.2
@@ -83,21 +100,8 @@ class CHI3Dataset(Dataset):
 
         mask = torch.ones((P, length, C), dtype=torch.bool)
 
-        # # Define a no movement camera angular velocity
-        # cam_angvel = (
-        #     torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=torch.float32)
-        #     .view(1, 1, 1, 6)
-        #     .expand(P, L, C, -1)
-        # )
-
         # Expand dimensions to match (P, L, C, ...)
         intrinsics = intrinsics.reshape(1, 1, C, 3, 3).expand(P, length, -1, -1, -1)
-        R_c2gv = (
-            extrinsics[..., :3, :3]
-            .clone()
-            .reshape(1, 1, C, 3, 3)
-            .expand(P, length, -1, -1, -1)
-        )
         extrinsics = extrinsics.reshape(1, 1, C, 3, 4).expand(P, length, -1, -1, -1)
 
         img_size = (
@@ -114,6 +118,7 @@ class CHI3Dataset(Dataset):
             joints_3d_c=joints_3d_c,
             smpl_params_w=smpl_params_w,
             smpl_params_c=smpl_params_c,
+            mhr_params=mhr_params,
             intrinsics=intrinsics,
             extrinsics=extrinsics,
             joints_2d=joints_2d,
@@ -121,7 +126,6 @@ class CHI3Dataset(Dataset):
             bbx_xyxy=bbx_xyxy,
             imgfeat=imgfeat,
             mask=mask,
-            R_c2gv=R_c2gv,
             img_size=img_size,
         )
 
@@ -133,6 +137,8 @@ class CHI3Dataset(Dataset):
         idx = self.sequences.index(sequence_name)
         return self[idx]
 
+
+"""
     def render_frame(self, sequence_name: str, frame_id: int, camera_id: int):
         # Get vertices for the specified frame and camera
         data = torch.load(self.data_dir / f"{sequence_name}.pt")
@@ -177,18 +183,40 @@ class CHI3Dataset(Dataset):
         return render_img, verts
 
     def render_sequence(
-        self, sequence_name: str, smpl_params_c: dict = None, save_dir: str = None
+        self,
+        sequence_name: str,
+        smpl_params_c: dict = None,
+        smpl_params_w: dict = None,
+        save_dir: str = None,
     ) -> None | list:
+        from einops import einsum
         from tqdm.auto import tqdm
 
-        from src.utils.smplx_lite import smplx_c_to_verts
-        # Get vertices for the specified frame and camera
+        from src.utils.smplx_lite import smplx_c_to_verts, smplx_w_to_verts
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        assert device == "cuda", "Rendering on CPU is too slow, please use a GPU."
 
         data = torch.load(self.data_dir / f"{sequence_name}.pt")
         intrinsics = data["intrinsics"]
         C = data["intrinsics"].shape[0]
 
-        if smpl_params_c is None:
+        if smpl_params_w is not None:
+            smplx_input = {k: v.to(device) for k, v in smpl_params_w.items()}
+            verts = smplx_w_to_verts(smplx_input)
+            P, L = verts.shape[:2]
+
+            extrinsics = (
+                data["extrinsics"].expand(P, L, -1, -1, -1).to(device)
+            )  # (P, L, C, 3, 4)
+
+            R = extrinsics[..., :3, :3].to(device)  # (P, L, C, 3, 3)
+            t = extrinsics[..., :3, 3].to(device)  # (P, L, C, 3, 1)
+            verts = einsum(
+                R, verts.unsqueeze(2), "... i j, ... v j -> ... v i"
+            ) + t.unsqueeze(-2)
+
+        elif smpl_params_c is None:
             smpl_params_c = data["smplx_c"]
             smpl_params_c["body_pose"] = (
                 smpl_params_c["body_pose"].unsqueeze(2).repeat(1, 1, C, 1)
@@ -197,12 +225,10 @@ class CHI3Dataset(Dataset):
                 smpl_params_c["betas"].unsqueeze(2).repeat(1, 1, C, 1)
             )
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        assert device == "cuda", "Rendering on CPU is too slow, please use a GPU."
+            smplx_input = {k: v.to(device) for k, v in smpl_params_c.items()}
 
-        smplx_input = {k: v.to(device) for k, v in smpl_params_c.items()}
+            verts = smplx_c_to_verts(smplx_input)
 
-        verts = smplx_c_to_verts(smplx_input)
         faces = torch.load(
             "/home/usuaris/imatge/jorge.pueyo/mv-hmr/src/utils/files/smpl_faces.pt"
         )
@@ -244,7 +270,9 @@ class CHI3Dataset(Dataset):
                 )
             )
             for frame_idx, bg_frame in tqdm(
-                enumerate(frame_generator), desc="Rendering frames"
+                enumerate(frame_generator),
+                desc="Rendering frames",
+                total=verts.shape[1],
             ):
                 rendered_imgs.append(
                     renderer.render(
@@ -270,3 +298,4 @@ class CHI3Dataset(Dataset):
 
         if save_dir is None:
             return rendered_cams
+"""

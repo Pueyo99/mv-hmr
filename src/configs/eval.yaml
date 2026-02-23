@@ -3,23 +3,23 @@ defaults:
   - _self_
 
 experiment:
-  name: baseline
+  name: cross_attn_6layer_chi3d  # Updated to match training config
 
 # Evaluation settings
 eval:
-  checkpoint: /home/usuaris/imatge/jorge.pueyo/mv-stam/outputs/no_camangvel/no_camangvel/checkpoints/best  # Path to checkpoint directory (required)
+  checkpoint: outputs/cross_attn_6layer_chi3d/cross_attn_6layer_chi3d/checkpoints/best  # Path to checkpoint directory (required, set via CLI or update here)
   output_dir: predictions/${experiment.name}  # Directory to save predictions
   dataset_root: /mnt/gpid08/users/jorge.pueyo/chi3d/  # Root directory of CHI3D dataset
-  split: test 
+  split: val 
+  max_len: 1000
   batch_size: 1  # Batch size for evaluation
   num_workers: 4  # Number of workers for data loading
 
-# Model configuration (should match training config)
+# Model configuration (must match training config for MVHMR)
 model:
-  latent_dim: 512
-  attention_type: "sequential"
-  attn_mean_seq: False
-  attn_window: 2
-  temporal_layers: 12
-  spatial_layers: 0
-  spatial_dim_factor: 4.0
+  embedding_dim: 512
+  decoder_layers: 6  # 6-layer cross-attention decoder
+  num_heads: 8
+  mlp_ratio: 4.0
+  dropout: 0.1
+  imgfeat_dim: 1024
