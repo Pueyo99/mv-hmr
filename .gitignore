@@ -4,5 +4,7 @@ predictions
 renders
 logs
 __pycache__/
+scripts/
+weights/
 train.sh
 eval.sh
