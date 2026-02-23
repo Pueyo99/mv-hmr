@@ -4,18 +4,12 @@ from collections import defaultdict
 from typing import Any, Dict
 
 import torch
+import torch.nn as nn
 from omegaconf import DictConfig
 from tqdm import tqdm
 
-from src.utils.augment import (
-    get_invisible_legs_mask,
-    get_visible_mask,
-    get_wham_aug_kp3d,
-    randomly_modify_hands_legs,
-)
-from src.utils.bbx import compute_cliff_bbx, compute_transl_full_cam
+from src.utils.bbx import compute_cliff_bbx
 from src.utils.keypoints import multicam_3d_to_2d, normalize_kp2d
-from src.utils.net import randomly_set_null_condition
 
 
 class Trainer:
@@ -26,8 +20,8 @@ class Trainer:
         scheduler,
         train_loader,
         val_loader,
-        losses: Dict[str, Any],
-        smplx,
+        loss: nn.Module,
+        smplx: nn.Module,
         normalizer,
         metrics,
         accelerator,
@@ -53,10 +47,7 @@ class Trainer:
         self.scheduler = scheduler
         self.train_loader = train_loader
         self.val_loader = val_loader
-        self.simple_loss = losses["simple"]
-        self.incam_loss = losses["incam"]
-        self.world_loss = losses["world"]
-        self.inter_dist_loss = losses["inter_dist"]
+        self.loss = loss
         self.smplx = smplx
         self.normalizer = normalizer
         self.metrics = metrics
@@ -87,48 +78,98 @@ class Trainer:
         )
         for batch_idx, batch in enumerate(pbar):
             with self.accelerator.accumulate(self.model):
-                outputs = dict()
-
-                batch, f_condition = self._prepare_batch(batch, split="train")
+                batch, model_input = self._prepare_batch(batch)
 
                 # Forward pass
                 self.optimizer.zero_grad()
 
                 model_output = self.model(
-                    **f_condition,
-                    edge_index=batch.edge_index,
+                    **model_input,
                     E=batch["extrinsics"],
                     K=batch["intrinsics"],
                     img_size=batch["img_size"],
                 )
 
-                decode_dict = self.normalizer.denormalize(
-                    model_output["pred_pose"],
-                    model_output["pred_betas"],
-                )
+                if False:
+                    # ===== NaN DEBUGGING: Check model outputs =====
+                    nan_in_model = False
+                    print(f"\n[Iteration {batch_idx}] Checking model outputs...")
 
-                outputs.update(
-                    {"model_output": model_output, "decode_dict": decode_dict}
-                )
+                    # Check SMPL-X predictions
+                    for key, value in model_output["smplx"].items():
+                        if isinstance(value, torch.Tensor):
+                            if torch.isnan(value).any():
+                                print(
+                                    f"  ❌ NaN detected in model_output['smplx']['{key}']"
+                                )
+                                print(
+                                    f"     Shape: {value.shape}, NaN count: {torch.isnan(value).sum().item()}"
+                                )
+                                nan_in_model = True
+                            else:
+                                print(
+                                    f"  ✓ model_output['smplx']['{key}'] - OK (min: {value.min().item():.4f}, max: {value.max().item():.4f})"
+                                )
 
-                outputs["pred_smpl_params_incam"] = {
-                    "body_pose": decode_dict["body_pose"],  # (B, L, P, 63)
-                    "betas": decode_dict["betas"],  # (B, L, P, 10)
-                    "global_orient": decode_dict["global_orient"],  # (B, L, P, 3)
-                    "transl": compute_transl_full_cam(
-                        model_output["pred_cam"], batch["bbx_xys"], batch["intrinsics"]
-                    ),
-                }
+                    # Check camera predictions
+                    for key, value in model_output["camera"].items():
+                        if isinstance(value, torch.Tensor):
+                            if torch.isnan(value).any():
+                                print(
+                                    f"  ❌ NaN detected in model_output['camera']['{key}']"
+                                )
+                                print(
+                                    f"     Shape: {value.shape}, NaN count: {torch.isnan(value).sum().item()}"
+                                )
+                                nan_in_model = True
+                            else:
+                                print(
+                                    f"  ✓ model_output['camera']['{key}'] - OK (min: {value.min().item():.4f}, max: {value.max().item():.4f})"
+                                )
+
+                    if nan_in_model:
+                        print(
+                            f"\n🚨 NaN detected in MODEL OUTPUT at iteration {batch_idx}"
+                        )
+                        print(
+                            f"   Sequence: {batch.sequence_name if hasattr(batch, 'sequence_name') else 'unknown'}"
+                        )
+                        raise ValueError("NaN in model output")
+
+                    print(f"  ✅ All model outputs are valid (no NaN)")
 
                 # Compute loss
-                loss, loss_dict = self._compute_loss(batch, outputs)
+                loss, loss_dict = self._compute_loss(batch, model_output, epoch)
 
-                if torch.isnan(loss).any():
-                    print(batch.sequence_name)
-                    raise ValueError("NaN in loss")
+                nan_in_loss = False
+                if False:
+                    # ===== NaN DEBUGGING: Check loss components =====
+                    print(f"\n[Iteration {batch_idx}] Checking loss components...")
 
-                outputs["loss"] = loss
-                outputs.update(loss_dict)
+                    for key, value in loss_dict.items():
+                        if isinstance(value, torch.Tensor):
+                            if torch.isnan(value).any() or torch.isinf(value).any():
+                                status = "NaN" if torch.isnan(value).any() else "Inf"
+                                print(f"  ❌ {status} detected in loss_dict['{key}']")
+                                print(
+                                    f"     Value: {value.item() if value.numel() == 1 else value}"
+                                )
+                                nan_in_loss = True
+                            else:
+                                print(f"  ✓ loss_dict['{key}'] = {value.item():.6f}")
+
+                if torch.isnan(loss).any() or torch.isinf(loss).any():
+                    print(
+                        f"\n🚨 NaN/Inf detected in TOTAL LOSS at iteration {batch_idx}"
+                    )
+                    print(f"   Total loss value: {loss.item()}")
+                    print(
+                        f"   Sequence: {batch.sequence_name if hasattr(batch, 'sequence_name') else 'unknown'}"
+                    )
+                    nan_in_loss = True
+
+                if nan_in_loss:
+                    raise ValueError("NaN in loss computation")
 
                 # Backward pass and optimization
                 self.accelerator.backward(loss)
@@ -159,6 +200,9 @@ class Trainer:
         for k in epoch_metrics.keys():
             epoch_metrics[k] /= epoch_samples if epoch_samples > 0 else 1
 
+        # Synchronize all processes before returning
+        self.accelerator.wait_for_everyone()
+
         return epoch_metrics
 
     def validate_epoch(self, epoch: int) -> Dict[str, float]:
@@ -180,139 +224,145 @@ class Trainer:
                 disable=not self.accelerator.is_local_main_process,
             )
             for batch_idx, batch in enumerate(pbar):
-                outputs = dict()
+                # Prepare validation input (same as training but without augmentation)
+                batch, model_input = self._prepare_batch(batch)
 
-                kps_2d = torch.cat(
-                    [batch["joints_2d"], torch.ones_like(batch["joints_2d"][..., 0:1])],
-                    dim=-1,
-                )
-                obs = normalize_kp2d(kps_2d, batch["bbx_xys"])
-                obs[~batch["mask"]] = 0
-
-                model_input = {
-                    "obs": obs,
-                    "f_cliffcam": compute_cliff_bbx(
-                        batch["bbx_xys"], batch["intrinsics"]
-                    ),
-                    "f_imgseq": batch["imgfeat"],
-                    "edge_index": batch.edge_index,
-                    "E": batch["extrinsics"],
-                    "K": batch["intrinsics"],
-                    "img_size": batch["img_size"],
-                }
-
-                model_output = self.model(**model_input)
-
-                decode_dict = self.normalizer.denormalize(
-                    model_output["pred_pose"],
-                    model_output["pred_betas"],
+                model_output = self.model(
+                    **model_input,
+                    E=batch["extrinsics"],
+                    K=batch["intrinsics"],
+                    img_size=batch["img_size"],
                 )
 
-                outputs.update(
-                    {"model_output": model_output, "decode_dict": decode_dict}
-                )
-
-                outputs["pred_smpl_params_incam"] = {
-                    "body_pose": decode_dict["body_pose"],  # (B, L, P, 63)
-                    "betas": decode_dict["betas"],  # (B, L, P, 10)
-                    "global_orient": decode_dict["global_orient"],  # (B, L, P, 3)
-                    "transl": compute_transl_full_cam(
-                        model_output["pred_cam"], batch["bbx_xys"], batch["intrinsics"]
-                    ),
-                }
+                # Convert predictions from 6D rotation to axis-angle for metrics
+                model_output_aa = self._convert_to_axis_angle(model_output)
 
                 self.metrics.update(
-                    outputs["pred_smpl_params_incam"],
-                    batch["smpl_params_c"],
+                    model_output_aa,
+                    batch["smpl_params_w"],
                     batch["mask"],
                     batch["ptr"],
+                    batch["extrinsics"],
                 )
 
             val_metrics = self.metrics.compute()
             self.metrics.reset()
 
+        # Synchronize all processes before returning
+        self.accelerator.wait_for_everyone()
+
         return val_metrics
 
-    def _prepare_batch(self, batch: Dict[str, Any], split: str) -> Dict[dict, dict]:
-        # Implementation remains the same as in original code
+    def _prepare_batch(self, batch: Dict[str, Any]) -> Dict[dict, dict]:
+        """Prepare batch for model input.
+
+        Args:
+            batch: Data batch from dataset
+
+        Returns:
+            batch: Original batch (potentially modified)
+            model_input: Dictionary with model inputs (keypoints, cliffcam, imgfeat)
+        """
         P, L, C = batch["mask"].shape
 
-        # Create augmented noisy-obs : gt_j3d(coco17)
-        with torch.no_grad():
-            gt_verts437, gt_j3d = self.smplx(**batch["smpl_params_c"])
-            root_ = gt_j3d[..., [11, 12], :].mean(-2, keepdim=True)
-            batch["gt_j3d"] = gt_j3d
-            batch["gt_cr_coco17"] = gt_j3d - root_
-            batch["gt_c_verts437"] = gt_verts437
-            batch["gt_cr_verts437"] = gt_verts437 - root_
+        # Get ground truth 2D keypoints by projecting 3D joints to camera views
+        # with torch.no_grad():
+        #    _, gt_j3d = self.smplx(**batch["smpl_params_c"])
 
-        noisy_j3d = gt_j3d + get_wham_aug_kp3d(gt_j3d.shape[:3]).cuda()
-        noisy_j3d = randomly_modify_hands_legs(noisy_j3d).cuda()
+        gt_j2d = multicam_3d_to_2d(batch["joints_3d_c"], batch["intrinsics"])
 
-        obs_i_j2d = multicam_3d_to_2d(noisy_j3d, batch["intrinsics"])
+        # Add confidence channel (all keypoints fully visible)
+        confidence = torch.ones_like(gt_j2d[..., 0:1])  # (P, L, C, 17, 1)
+        kps_with_conf = torch.cat([gt_j2d, confidence], dim=-1)  # (P, L, C, 17, 3)
 
-        j2d_visible_mask = get_visible_mask(gt_j3d.shape[:3]).cuda()  # (B, L, P, J)
-        # Set close-to-image-plane points as invisible
-        j2d_visible_mask[noisy_j3d[..., 2] < 0.3] = False
+        # Normalize keypoints to [0, 1] with respect to bounding boxes
+        normalized_kps = normalize_kp2d(
+            kps_with_conf, batch["bbx_xys"]
+        )  # (P, L, C, 17, 3)
 
-        # Set both legs as invisible for a period
-        legs_invisible_mask = get_invisible_legs_mask(gt_j3d.shape[:3]).cuda()
-        j2d_visible_mask[legs_invisible_mask] = False
+        # Set untrusted frames to zero (where mask is False)
+        normalized_kps[~batch["mask"]] = 0
 
-        obs_kp2d = torch.cat(
-            [obs_i_j2d, j2d_visible_mask[:, :, :, :, None].float()], dim=-1
-        )
-
-        obs = normalize_kp2d(obs_kp2d, batch["bbx_xys"])  # (P, L, C, J, 3)
-        obs[~j2d_visible_mask] = 0  # if not visible, set to (0,0,0)
-        batch["obs"] = obs
-
-        # Set untrusted frames to False
-        batch["obs"][~batch["mask"]] = 0
-
+        # Compute CLIFF camera parameters
         cliff_cam = compute_cliff_bbx(
             batch["bbx_xys"], batch["intrinsics"]
-        )  # (B, L, P, 3)
+        )  # (P, L, C, 3)
 
-        f_condition = {
-            "obs": batch["obs"],  # (B, L, P, J, 3)
-            "f_cliffcam": cliff_cam,  # (B, L, P, 3)
-            "f_imgseq": batch["imgfeat"],  # (B, L, P, C=1024)
-            # "mask": batch["mask"],
+        # Prepare model input
+        model_input = {
+            "keypoints": normalized_kps,  # (P, L, C, 17, 3)
+            "cliffcam": cliff_cam,  # (P, L, C, 3)
+            "imgfeat": batch["imgfeat"],  # (P, L, C, 1024)
         }
 
-        f_condition = randomly_set_null_condition(f_condition, 0.1)
+        return batch, model_input
 
-        return batch, f_condition
+    def _compute_loss(self, inputs: dict, outputs: dict, epoch: int) -> tuple:
+        """Compute loss for SMPL-X parameters.
 
-    def _compute_loss(self, inputs: dict, outputs: dict) -> tuple:
-        targets = self.normalizer.normalize(inputs["smpl_params_c"])
-        preds = (
-            outputs["model_output"]["pred_pose"],
-            outputs["model_output"]["pred_betas"],
+        Args:
+            inputs: Batch data containing ground truth in inputs["smpl_params_w"]
+            outputs: Model predictions with structure {"smplx": {...}, "camera": {...}}
+            epoch: Current epoch number
+
+        Returns:
+            loss: Total weighted loss
+            loss_dict: Dictionary with all individual loss components
+        """
+
+        # Compute loss (SMPLXHead output already in correct format for SMPLXLoss)
+        outputs["smplx"]["transl"] = outputs["camera"]["transl_w"]
+        loss, loss_dict = self.loss(
+            preds=outputs["smplx"],
+            targets=inputs["smpl_params_w"],
+            Rt=inputs["extrinsics"],
+            K=inputs["intrinsics"],
         )
-        mask = inputs["mask"]
-
-        simple_loss = self.simple_loss(targets, preds, mask)
-        incam_loss, incam_loss_dict = self.incam_loss(inputs, outputs)
-        inter_dist_loss = self.inter_dist_loss(
-            preds=outputs["pred_smpl_params_incam"],
-            targets=inputs["smpl_params_c"],
-            ptr=inputs["ptr"],
-        )
-        world_loss, world_dict = self.world_loss(
-            outputs["pred_smpl_params_incam"],
-            inputs["smpl_params_w"],
-            inputs["extrinsics"],
-        )
-
-        loss = simple_loss + incam_loss + inter_dist_loss + world_loss
-        loss_dict = incam_loss_dict
-        loss_dict["simple"] = simple_loss
-        loss_dict["inter_dist"] = inter_dist_loss
-        loss_dict.update(world_dict)
 
         return loss, loss_dict
+
+    def _convert_to_axis_angle(self, model_output: dict) -> dict:
+        """Convert model predictions from 6D rotation to axis-angle format.
+
+        Args:
+            model_output: Model output with structure {"smplx": {...}, "camera": {...}}
+                          where smplx contains 6D rotations
+
+        Returns:
+            Converted output with axis-angle rotations for SMPL-X model
+        """
+        from pytorch3d.transforms import matrix_to_axis_angle, rotation_6d_to_matrix
+
+        # Create a copy to avoid modifying the original
+        output_aa = {"smplx": {}, "camera": model_output["camera"]}
+        smplx_preds = model_output["smplx"]
+
+        for key, value in smplx_preds.items():
+            if key in ["global_orient", "body_pose", "pose"]:
+                # Convert from 6D rotation to axis-angle
+                if value.shape[-1] == 6:  # 6D rotation
+                    # Convert: 6D -> rotation matrix -> axis-angle
+                    rot_mat = rotation_6d_to_matrix(value)
+                    value_aa = matrix_to_axis_angle(rot_mat)
+                    output_aa["smplx"][key] = value_aa
+                else:
+                    # Already in axis-angle or different format
+                    output_aa["smplx"][key] = value
+            else:
+                # Non-rotation parameters (betas, expression, etc.)
+                output_aa["smplx"][key] = value
+
+        # Handle full "pose" tensor - split into global_orient and body_pose
+        if "pose" in output_aa["smplx"]:
+            # pose: (P, L, 54, 3) in AA -> split into components
+            full_pose = output_aa["smplx"]["pose"]
+            output_aa["smplx"]["global_orient"] = full_pose[:, :, 0, :]  # (P, L, 3)
+            output_aa["smplx"]["body_pose"] = full_pose[:, :, 1:, :].reshape(
+                *full_pose.shape[:2], -1
+            )  # (P, L, 53*3)
+            del output_aa["smplx"]["pose"]
+
+        return output_aa
 
     def save_checkpoint(
         self, checkpoint_name: str, output_dir: str, training_state: dict = None

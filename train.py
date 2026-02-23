@@ -15,12 +15,12 @@ from schedulefree import AdamWScheduleFree
 from torch_geometric.loader import DataLoader
 
 from src.datasets import CHI3Dataset
-from src.loss import InCamLoss, InterDistanceLoss, SimpleLoss, WorldLoss
+from src.smplx_loss import SMPLXLoss
 from src.metrics import SMPLMetric
-from src.models.stam import MultiGVHMR
+from src.models.mvhmr import MVHMR
 from src.trainer import Trainer
 from src.utils.normalize import Normalizer
-from src.utils.smplx_lite import SmplxLiteV437Coco17
+from src.utils.smplx_layer import SMPLXLayer
 
 log = logging.getLogger(__name__)
 
@@ -36,8 +36,8 @@ def set_seed(seed: int):
     os.environ["PYTHONHASHSEED"] = str(seed)
 
 
-def build_model(cfg: DictConfig, device: torch.device) -> MultiGVHMR:
-    """Construct and initialize the GVHMR model.
+def build_model(cfg: DictConfig, device: torch.device) -> MVHMR:
+    """Construct and initialize the MVHMR model.
 
     Args:
         cfg: Configuration object
@@ -46,7 +46,7 @@ def build_model(cfg: DictConfig, device: torch.device) -> MultiGVHMR:
     Returns:
         Initialized model
     """
-    model = MultiGVHMR(**cfg.model)
+    model = MVHMR(**cfg.model)
     model = model.to(device)
     return model
 
@@ -105,27 +105,10 @@ def build_dataloader(cfg: DictConfig, split: str) -> DataLoader:
         batch_size=batch_size,
         num_workers=cfg.train.num_workers,
         shuffle=(split == "train"),
-        pin_memory=True,
-        persistent_workers=True,
+        pin_memory=False,
+        persistent_workers=False,  # Disable to prevent hanging in multi-GPU
+        prefetch_factor=2 if cfg.train.num_workers > 0 else None,
     )
-
-
-def build_losses(cfg: DictConfig, smplx) -> Dict[str, Any]:
-    """Build all loss functions.
-
-    Args:
-        cfg: Configuration object
-        smplx: SMPL-X model
-
-    Returns:
-        Dictionary of loss functions
-    """
-    return {
-        "simple": SimpleLoss(weight=1.0),
-        "incam": InCamLoss(cfg.weights, smplx),
-        "world": WorldLoss(cfg.weights, smplx),
-        "inter_dist": InterDistanceLoss(cfg.weights.iprd, smplx=smplx),
-    }
 
 
 def log_metrics(
@@ -205,13 +188,13 @@ def main(cfg: DictConfig) -> None:
 
     # Build components
     log.info("Building model and components...")
-    smplx = SmplxLiteV437Coco17().to(device)
+    smplx = SMPLXLayer().to(device)
     normalizer = Normalizer(device)
 
     model = build_model(cfg, device)
     optimizer = build_optimizer(cfg, model)
     scheduler = build_scheduler(cfg, optimizer)
-    losses = build_losses(cfg, smplx)
+    loss = SMPLXLoss(cfg.weights, smplx=smplx).to(device)
 
     train_loader = build_dataloader(cfg, split="train")
     val_loader = build_dataloader(cfg, split="val")
@@ -243,7 +226,7 @@ def main(cfg: DictConfig) -> None:
         scheduler=scheduler,
         train_loader=train_loader,
         val_loader=val_loader,
-        losses=losses,
+        loss=loss,
         smplx=smplx,
         normalizer=normalizer,
         metrics=metrics,

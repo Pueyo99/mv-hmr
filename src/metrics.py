@@ -1,6 +1,26 @@
 import torch
-from einops import rearrange
+from einops import einsum, rearrange, repeat
 from torchmetrics import Metric
+
+
+def world_to_camera(points_w: torch.Tensor, Rt: torch.Tensor):
+    """
+    Transform 3D points from world coordinates to camera coordinates.
+
+    Args:
+        points_w (torch.Tensor): 3D points in world coordinates of shape (..., C, N, 3).
+        Rt (torch.Tensor): Camera extrinsic matrix of shape (..., C, 3, 4).
+
+    Returns:
+        torch.Tensor: 3D points in camera coordinates of shape (..., C, N, 3).
+    """
+    points_h = torch.cat(
+        [points_w, torch.ones(*points_w.shape[:-1], 1, device=points_w.device)], dim=-1
+    )  # (..., C, N, 4)
+
+    points_c = einsum(Rt, points_h, "... j i, ... n i -> ... n j")  # (..., C, N, 3)
+
+    return points_c
 
 
 class SMPLMetric(Metric):
@@ -25,11 +45,42 @@ class SMPLMetric(Metric):
         target: torch.Tensor,
         mask: torch.Tensor,
         ptr: torch.Tensor,
+        Rt: torch.Tensor,
     ):
         m2mm = 1e3  # Convert meters to millimeters
 
-        pred_verts, pred_j3d = self.smplx(**preds)
-        target_verts, target_j3d = self.smplx(**target)
+        # Format preds and target to be compatible with smplx
+        P, L = target["betas"].shape[:2]
+        betas = repeat(preds["smplx"]["betas"], "p d-> p l d", l=L)
+        global_orient = preds["smplx"]["global_orient"]
+        body_pose = preds["smplx"]["body_pose"][..., : 21 * 3]
+        transl = preds["camera"]["transl_w"]
+
+        smplx_preds = {
+            "betas": betas,
+            "global_orient": global_orient,
+            "body_pose": body_pose,
+            "transl": transl,
+        }
+
+        smplx_target = {
+            "betas": target["betas"],
+            "global_orient": target["global_orient"],
+            "body_pose": target["body_pose"].reshape(P, L, -1),
+            "transl": target["transl"],
+        }
+
+        pred_verts, pred_j3d = self.smplx(**smplx_preds)
+        target_verts, target_j3d = self.smplx(**smplx_target)
+
+        # Select body-only joints (0-21): excludes jaw(22), eyes(23-24), hands(25-54)
+        pred_j3d = pred_j3d[..., :22, :]
+        target_j3d = target_j3d[..., :22, :]
+
+        pred_verts = world_to_camera(pred_verts.unsqueeze(2), Rt)
+        pred_j3d = world_to_camera(pred_j3d.unsqueeze(2), Rt)
+        target_verts = world_to_camera(target_verts.unsqueeze(2), Rt)
+        target_j3d = world_to_camera(target_j3d.unsqueeze(2), Rt)
 
         P, L, C = pred_j3d.shape[:3]
         self.total_samples += P * L * C
@@ -102,10 +153,9 @@ class SMPLMetric(Metric):
         Returns:
             list[torch.Tensor]: Aligned inputs with the same shape.
         """
-        # Compute the pelvis translation vector
-        pelvis_id = [11, 12]
-        pred_pelvis = pred_j3d[..., pelvis_id, :].mean(dim=-2, keepdim=True).clone()
-        target_pelvis = target_j3d[..., pelvis_id, :].mean(dim=-2, keepdim=True).clone()
+        # Pelvis = joint 0 in SMPLX ordering
+        pred_pelvis = pred_j3d[..., [0], :].clone()
+        target_pelvis = target_j3d[..., [0], :].clone()
 
         pred_j3d -= pred_pelvis
         target_j3d -= target_pelvis
@@ -222,8 +272,8 @@ class SMPLMetric(Metric):
             pred_joints = pred_j3d[start:end]
             gt_joints = target_j3d[start:end]
 
-            gt_root = gt_joints[..., [11, 12], :].mean(-2, keepdim=True)
-            pred_root = pred_joints[..., [11, 12], :].mean(-2, keepdim=True)
+            gt_root = gt_joints[..., [0], :]
+            pred_root = pred_joints[..., [0], :]
 
             gt_root_position = rearrange(gt_root, "p l ... -> l p ...")
             gt_root_distance = gt_root_position.unsqueeze(

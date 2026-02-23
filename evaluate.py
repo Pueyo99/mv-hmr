@@ -1,27 +1,28 @@
 import logging
 import os
 from pathlib import Path
+import cProfile
+import pstats
 
 import hydra
 import torch
 from accelerate import Accelerator
 from omegaconf import DictConfig, OmegaConf
+from pytorch3d.transforms import rotation_6d_to_matrix, matrix_to_axis_angle
 from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 
 import src.utils.stats_compose as stats_compose
 from src.datasets import CHI3Dataset
-from src.models.stam import MultiGVHMR
-from src.utils.bbx import compute_cliff_bbx, compute_transl_full_cam
+from src.models.mvhmr import MVHMR
+from src.utils.bbx import compute_cliff_bbx
 from src.utils.keypoints import normalize_kp2d
-from src.utils.normalize import Normalizer
-from src.utils.smplx_lite import SmplxLiteV437Coco17
 
 log = logging.getLogger(__name__)
 
 
-def build_model(cfg: DictConfig, device: torch.device) -> MultiGVHMR:
-    """Construct and initialize the GVHMR model.
+def build_model(cfg: DictConfig, device: torch.device) -> MVHMR:
+    """Construct and initialize the MVHMR model.
 
     Args:
         cfg: Configuration object
@@ -30,7 +31,7 @@ def build_model(cfg: DictConfig, device: torch.device) -> MultiGVHMR:
     Returns:
         Initialized model
     """
-    model = MultiGVHMR(**cfg.model)
+    model = MVHMR(**cfg.model)
     model = model.to(device)
     return model
 
@@ -44,7 +45,9 @@ def build_dataloader(cfg: DictConfig) -> DataLoader:
     Returns:
         DataLoader
     """
-    dataset = CHI3Dataset(root=cfg.eval.dataset_root, split=cfg.eval.split)
+    dataset = CHI3Dataset(
+        root=cfg.eval.dataset_root, split=cfg.eval.split, max_len=cfg.eval.max_len
+    )
 
     return DataLoader(
         dataset,
@@ -73,9 +76,8 @@ def load_checkpoint(model, checkpoint_path: str, accelerator: Accelerator):
 
 @torch.no_grad()
 def evaluate_and_save(
-    model: MultiGVHMR,
+    model: MVHMR,
     dataloader: DataLoader,
-    normalizer: Normalizer,
     output_dir: Path,
     device: torch.device,
     accelerator: Accelerator,
@@ -85,7 +87,6 @@ def evaluate_and_save(
     Args:
         model: The model to evaluate
         dataloader: DataLoader for the validation set
-        normalizer: Normalizer for denormalizing predictions
         output_dir: Directory to save predictions
         device: Device to run inference on
         accelerator: Accelerator instance
@@ -102,45 +103,59 @@ def evaluate_and_save(
         disable=not accelerator.is_local_main_process,
     )
 
+    pr = cProfile.Profile()
+    pr.enable()
+
     for batch_idx, batch in enumerate(pbar):
         # Prepare input observations
         kps_2d = torch.cat(
             [batch["joints_2d"], torch.ones_like(batch["joints_2d"][..., 0:1])],
             dim=-1,
         )
-        obs = normalize_kp2d(kps_2d, batch["bbx_xys"])
-        obs[~batch["mask"]] = 0
+        keypoints = normalize_kp2d(kps_2d, batch["bbx_xys"])
+        keypoints[~batch["mask"]] = 0
 
-        # Prepare model input
-        model_input = {
-            "obs": obs,
-            "f_cliffcam": compute_cliff_bbx(batch["bbx_xys"], batch["intrinsics"]),
-            "f_imgseq": batch["imgfeat"],
-            "E": batch["extrinsics"],
-            "K": batch["intrinsics"],
-            "img_size": batch["img_size"],
-        }
-
-        for k, v in model_input.items():
-            print(k, v.shape)
+        # Prepare model input (matching MVHMR.forward signature)
+        # Expected args: keypoints, cliffcam, imgfeat, E, K, img_size
+        cliffcam = compute_cliff_bbx(batch["bbx_xys"], batch["intrinsics"])
+        imgfeat = batch["imgfeat"]
 
         # Forward pass
-        model_output = model(**model_input)
-
-        # Denormalize predictions
-        decode_dict = normalizer.denormalize(
-            model_output["pred_pose"],
-            model_output["pred_betas"],
+        model_output = model(
+            keypoints=keypoints,
+            cliffcam=cliffcam,
+            imgfeat=imgfeat,
+            E=batch["extrinsics"],
+            K=batch["intrinsics"],
+            img_size=batch["img_size"],
         )
 
-        # Construct pred_smpl_params_incam
-        pred_smpl_params_incam = {
-            "body_pose": decode_dict["body_pose"],  # (P, L, C, 63)
-            "betas": decode_dict["betas"],  # (P, L, C, 10)
-            "global_orient": decode_dict["global_orient"],  # (P, L, C, 3)
-            "transl": compute_transl_full_cam(
-                model_output["pred_cam"], batch["bbx_xys"], batch["intrinsics"]
-            ),  # (P, L, C, 3)
+        # Model now outputs {"smplx": {...}, "camera": {...}}
+        # Extract predictions from the new format
+        smplx_output = model_output["smplx"]
+        camera_output = model_output["camera"]
+
+        # Convert 6D rotation to axis-angle for compatibility with SMPL-X
+        # global_orient: (P, L, 6) -> (P, L, 3)
+        global_orient_6d = smplx_output["global_orient"]  # (P, L, 6)
+        global_orient_rotmat = rotation_6d_to_matrix(global_orient_6d)  # (P, L, 3, 3)
+        global_orient_aa = matrix_to_axis_angle(global_orient_rotmat)  # (P, L, 3)
+
+        # body_pose: (P, L, 54, 6) -> (P, L, 54, 3) -> (P, L, 162) flattened
+        body_pose_6d = smplx_output["body_pose"]  # (P, L, 54, 6)
+        body_pose_rotmat = rotation_6d_to_matrix(body_pose_6d)  # (P, L, 54, 3, 3)
+        body_pose_aa = matrix_to_axis_angle(body_pose_rotmat)  # (P, L, 54, 3)
+        # Flatten to match SMPL-X format: (P, L, 54*3) = (P, L, 162)
+        P, L, J, _ = body_pose_aa.shape
+        body_pose_flat = body_pose_aa.reshape(P, L, J * 3)  # (P, L, 162)
+
+        # Prepare SMPL parameters in world coordinates (in axis-angle format)
+        pred_smpl_params_w = {
+            "betas": smplx_output["betas"],  # (P, 10) - aggregated across L
+            "global_orient": global_orient_aa,  # (P, L, 3) in axis-angle
+            "body_pose": body_pose_flat,  # (P, L, 162) in axis-angle, flattened
+            "expression": smplx_output["expression"],  # (P, L, 10)
+            "transl": camera_output["transl_w"],  # (P, L, 3)
         }
 
         # Get sequence names from batch
@@ -155,10 +170,13 @@ def evaluate_and_save(
             end_idx = ptr[seq_idx + 1]
 
             # Extract predictions for this sequence
-            seq_predictions = {
-                key: value[start_idx:end_idx].cpu()
-                for key, value in pred_smpl_params_incam.items()
-            }
+            seq_predictions = {}
+            for key, value in pred_smpl_params_w.items():
+                # Handle betas differently as it's (P, 10) not (P, L, ...)
+                if key == "betas":
+                    seq_predictions[key] = value[start_idx:end_idx].cpu()
+                else:
+                    seq_predictions[key] = value[start_idx:end_idx].cpu()
 
             # Get sequence name
             seq_name = sequence_names[seq_idx]
@@ -169,6 +187,10 @@ def evaluate_and_save(
 
             if accelerator.is_local_main_process:
                 pbar.set_postfix({"last_saved": seq_name})
+    
+    pr.disable()
+    s = pstats.Stats(pr)
+    s.strip_dirs().sort_stats("cumulative").print_stats(20)
 
     log.info(f"Evaluation complete. Predictions saved to {output_dir}")
 
@@ -197,9 +219,7 @@ def main(cfg: DictConfig) -> None:
     device = accelerator.device
 
     # Build components
-    log.info("Building model and components...")
-    smplx = SmplxLiteV437Coco17().to(device)
-    normalizer = Normalizer(device)
+    log.info("Building model...")
     model = build_model(cfg, device)
 
     # Build dataloader
@@ -219,7 +239,6 @@ def main(cfg: DictConfig) -> None:
     evaluate_and_save(
         model=model,
         dataloader=dataloader,
-        normalizer=normalizer,
         output_dir=output_dir,
         device=device,
         accelerator=accelerator,

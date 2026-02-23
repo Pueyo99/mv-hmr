@@ -1,247 +1,21 @@
+from functools import partial
+from typing import Literal
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import einsum, rearrange
 from pytorch3d.transforms import (
     axis_angle_to_matrix,
+    matrix_to_rotation_6d,
+    rotation_6d_to_matrix,
 )
-
-from src.utils.geo import get_a_pred_cam, rollout_local_transl_vel
-from src.utils.postprocess import get_static_joint_mask
-from src.utils.project import fk_v2, project_to_bi01
-
-
-class SimpleLoss(nn.Module):
-    def __init__(self, weight: float):
-        super().__init__()
-        self.weight = weight
-        self.loss_fn = nn.MSELoss(reduction="none")
-
-    def forward(
-        self,
-        preds: tuple[torch.Tensor, torch.Tensor],
-        targets: torch.Tensor,
-        mask: torch.Tensor,
-    ):
-        preds = torch.concat([*preds], dim=-1)
-        targets = torch.concat([*targets], dim=-1)
-
-        loss = self.loss_fn(preds, targets)
-        mask = mask[..., None].expand(-1, -1, -1, preds.size(-1))  # (P, L, C, D)
-        return (mask * loss).mean()
-
-
-class InCamLoss(nn.Module):
-    def __init__(self, weights: dict, body_model: nn.Module):
-        super().__init__()
-        self.weights = weights
-        self.body_model = body_model
-
-    def forward(self, inputs: dict, outputs: dict):
-        loss = 0
-        loss_dict = {}
-
-        model_output = outputs["model_output"]
-        mask = inputs["mask"]
-
-        # Align predictions and GT by substrating the root joints
-        pred_c_j3d = fk_v2(
-            **outputs["pred_smpl_params_incam"], body_model=self.body_model
-        )
-        pred_cr_j3d = pred_c_j3d - pred_c_j3d[..., :1, :]
-
-        gt_c_j3d = fk_v2(**inputs["smpl_params_c"], body_model=self.body_model)
-        gt_cr_j3d = gt_c_j3d - gt_c_j3d[..., :1, :]  # (P, L, J, 3)
-
-        """Root aligned C-MPJPE Loss overt the 3D joints"""
-        if self.weights.cr_j3d > 0.0:
-            cr_j3d_loss = F.mse_loss(pred_cr_j3d, gt_cr_j3d, reduction="none")
-            cr_j3d_loss = (cr_j3d_loss * mask[..., None, None]).mean()
-
-            loss += cr_j3d_loss * self.weights.cr_j3d
-            loss_dict["cr_j3d"] = cr_j3d_loss
-
-        """Camera Translation, using the weak perspective parameters"""
-        if self.weights.transl_c > 0.0:
-            pred_cam = model_output["pred_cam"]  # (P, L, 3)
-
-            gt_transl = inputs["smpl_params_c"]["transl"]  # (P, L, 3)
-            gt_pred_cam = get_a_pred_cam(
-                gt_transl, inputs["bbx_xys"], inputs["intrinsics"]
-            )  # (P, L, 3)
-
-            gt_pred_cam[gt_pred_cam.isinf()] = -1  # this will be handled by valid_mask
-
-            # Skip gts that are not good during random construction
-            gt_j3d_z_min = inputs["gt_j3d"][..., 2].min(dim=-1)[0]
-            valid_mask = (
-                (gt_j3d_z_min > 0.3)
-                * (gt_pred_cam[..., 0] > 0.3)
-                * (gt_pred_cam[..., 0] < 5.0)
-                * (gt_pred_cam[..., 1] > -3.0)
-                * (gt_pred_cam[..., 1] < 3.0)
-                * (gt_pred_cam[..., 2] > -3.0)
-                * (gt_pred_cam[..., 2] < 3.0)
-                * (inputs["bbx_xys"][..., 2] > 0)
-            )[..., None]
-            transl_c_loss = F.mse_loss(pred_cam, gt_pred_cam, reduction="none")
-            transl_c_loss = (transl_c_loss * mask[..., None] * valid_mask).mean()
-
-            loss += transl_c_loss * self.weights.transl_c
-            loss_dict["transl_c"] = transl_c_loss
-
-        """2D Joint Loss"""
-        if self.weights.j2d > 0.0:
-            reproj_z_thr = 0.3
-            pred_c_j3d_z0_mask = pred_c_j3d[..., 2].abs() <= reproj_z_thr
-            pred_c_j3d[pred_c_j3d_z0_mask] = reproj_z_thr
-            gt_c_j3d_z0_mask = gt_c_j3d[..., 2].abs() <= reproj_z_thr
-            gt_c_j3d[gt_c_j3d_z0_mask] = reproj_z_thr
-
-            pred_j2d_01 = project_to_bi01(
-                pred_c_j3d, inputs["bbx_xys"], inputs["intrinsics"]
-            )
-            gt_j2d_01 = project_to_bi01(
-                gt_c_j3d, inputs["bbx_xys"], inputs["intrinsics"]
-            )  # (B, L, J, 2)
-
-            valid_mask = (
-                (gt_c_j3d[..., 2] > reproj_z_thr)
-                * (pred_c_j3d[..., 2] > reproj_z_thr)  # Be safe
-                * (gt_j2d_01[..., 0] > 0.0)
-                * (gt_j2d_01[..., 0] < 1.0)
-                * (gt_j2d_01[..., 1] > 0.0)
-                * (gt_j2d_01[..., 1] < 1.0)
-            )[..., None]
-            # Do not supervise on 3dpw
-            j2d_loss = F.mse_loss(pred_j2d_01, gt_j2d_01, reduction="none")
-
-            j2d_loss = (j2d_loss * mask[..., None, None] * valid_mask).mean()
-
-            loss += j2d_loss * self.weights.j2d
-            loss_dict["j2d"] = j2d_loss
-
-        """Root Aligned 3D Vertices Loss """
-        if self.weights.cr_verts > 0.0:
-            pred_c_verts437, pred_c_j17 = self.body_model(
-                **outputs["pred_smpl_params_incam"]
-            )
-            root_ = pred_c_j17[..., [11, 12], :].mean(-2, keepdim=True)
-            pred_cr_verts437 = pred_c_verts437 - root_
-
-            gt_cr_verts437 = inputs["gt_cr_verts437"]  # (B, L, 437, 3)
-            cr_vert_loss = F.mse_loss(
-                pred_cr_verts437, gt_cr_verts437, reduction="none"
-            )
-            cr_vert_loss = (cr_vert_loss * mask[..., None, None]).mean()
-
-            loss += cr_vert_loss * self.weights.cr_verts
-            loss_dict["cr_vert"] = cr_vert_loss
-
-        """2D Vertices Loss"""
-        if self.weights.verts2d > 0:
-            gt_c_verts437 = inputs["gt_c_verts437"]  # (B, L, 437, 3)
-
-            # prevent divide 0 or small value to overflow(fp16)
-            reproj_z_thr = 0.3
-            pred_c_verts437_z0_mask = pred_c_verts437[..., 2].abs() <= reproj_z_thr
-            pred_c_verts437[pred_c_verts437_z0_mask] = reproj_z_thr
-
-            gt_c_verts437_z0_mask = gt_c_verts437[..., 2].abs() <= reproj_z_thr
-            gt_c_verts437[gt_c_verts437_z0_mask] = reproj_z_thr
-
-            if inputs["bbx_xys"].sum(dim=-1).min() == 0:
-                print("bbx_xys should not be zero")
-                print(inputs["meta"]["sample_id"])
-
-            pred_verts2d_01 = project_to_bi01(
-                pred_c_verts437, inputs["bbx_xys"], inputs["intrinsics"]
-            )
-            gt_verts2d_01 = project_to_bi01(
-                gt_c_verts437, inputs["bbx_xys"], inputs["intrinsics"]
-            )  # (B, L, 437, 2)
-
-            valid_mask = (
-                (gt_c_verts437[..., 2] > reproj_z_thr)
-                * (pred_c_verts437[..., 2] > reproj_z_thr)  # Be safe
-                * (gt_verts2d_01[..., 0] > 0.0)
-                * (gt_verts2d_01[..., 0] < 1.0)
-                * (gt_verts2d_01[..., 1] > 0.0)
-                * (gt_verts2d_01[..., 1] < 1.0)
-            )[..., None]
-
-            verts2d_loss = F.mse_loss(pred_verts2d_01, gt_verts2d_01, reduction="none")
-
-            # FIXME: find the reason why this happens, probably due to project_to_bi01
-            verts2d_loss = (verts2d_loss * mask[..., None, None] * valid_mask).mean()
-
-            loss += verts2d_loss * self.weights.verts2d
-            loss_dict["verts2d"] = verts2d_loss
-
-        return loss, loss_dict
-
-
-class GlobalLoss(nn.Module):
-    def __init__(self, weights: dict, body_model: nn.Module):
-        super().__init__()
-        self.weights = weights
-        self.body_model = body_model
-
-    def forward(self, inputs: dict, outputs: dict):
-        loss = 0
-        loss_dict = {}
-
-        decode_dict = outputs["decode_dict"]
-
-        mask = inputs["mask"].clone()  # (P, L, C)
-
-        """Global Translation Loss via Rollout"""
-        if self.weights.transl_w > 0.0:
-            gt_transl_w = inputs["smpl_params_w"]["transl"]
-            gt_global_orient_w = inputs["smpl_params_w"]["global_orient"]
-            local_transl_vel = decode_dict["local_transl_vel"]
-
-            pred_transl_w = rollout_local_transl_vel(
-                local_transl_vel, gt_global_orient_w, gt_transl_w[:, [0]]
-            )
-
-            trans_w_loss = F.l1_loss(pred_transl_w, gt_transl_w, reduction="none")
-            trans_w_loss = (trans_w_loss * mask[..., None]).mean()
-
-            loss += trans_w_loss * self.weights.transl_w
-            loss_dict["transl_w"] = trans_w_loss
-
-        if self.weights.static_conf_bce > 0.0:
-            vel_thr = 0.15
-            assert vel_thr > 0.0
-
-            # fmt: off
-            # Joints: [L_Ankle, L_foot, R_Ankle, R_foot, L_wrist, R_wrist]
-            joint_ids = [7, 10, 8, 11, 20, 21]
-            # fmt: on
-
-            gt_w_j3d = fk_v2(**inputs["smpl_params_w"], body_model=self.body_model)
-
-            static_gt = get_static_joint_mask(
-                gt_w_j3d, vel_thr=vel_thr, repeat_last=True
-            )  # (B, L, J)
-            static_gt = static_gt[..., joint_ids, :].float()  # (B, L, J')
-            pred_static_conf_logits = outputs["model_output"]["static_conf_logits"]
-
-            static_conf_loss = F.binary_cross_entropy_with_logits(
-                pred_static_conf_logits, static_gt, reduction="none"
-            )
-            static_conf_loss = (static_conf_loss * mask[..., None]).mean()
-            loss += static_conf_loss * self.weights.static_conf_bce
-            loss_dict["static_conf"] = static_conf_loss
-
-        return loss, loss_dict
 
 
 class InterDistanceLoss(nn.Module):
-    def __init__(self, weight: float, smplx: nn.Module):
+    def __init__(self, weights: dict, smplx: nn.Module):
         super().__init__()
-        self.weight = weight
+        self.weights = weights
         self.smplx = smplx
 
     def forward(self, preds: dict, targets: dict, ptr: torch.Tensor):
@@ -275,61 +49,374 @@ class InterDistanceLoss(nn.Module):
 
             loss += (gt_root_distance - pred_root_distance).abs().mean()
 
-        return (loss / n_seq) * self.weight
+        loss_dict = {"iprd": loss / n_seq}
+        loss = (loss / n_seq) * self.weights["iprd"]
+
+        return loss, loss_dict
 
 
-class WorldLoss(nn.Module):
+class TranslationLoss(nn.Module):
+    def __init__(self, weights: dict):
+        super().__init__()
+        self.weights = weights
+        self.loss_fn = nn.MSELoss(reduction="mean")
+
+    def forward(
+        self,
+        pred_transl_w: torch.Tensor,
+        gt_transl_w: torch.Tensor,
+    ) -> torch.Tensor:
+        transl_loss_w = self.loss_fn(pred_transl_w, gt_transl_w)
+
+        loss = transl_loss_w * self.weights["transl_w"]
+        loss_dict = {"transl_w": transl_loss_w}
+
+        return loss, loss_dict
+
+
+class BetasPoseLoss(nn.Module):
+    def __init__(self, weights: dict):
+        super().__init__()
+        self.weights = weights
+        self.loss_fn = nn.MSELoss(reduction="mean")
+
+    def forward(
+        self,
+        pred_betas: torch.Tensor,
+        gt_betas: torch.Tensor,
+        pred_pose: torch.Tensor,
+        gt_pose: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict]:
+        # Straightforward MSE Losses over SMPL parameters
+        betas_loss = self.loss_fn(pred_betas, gt_betas)
+
+        # Body Pose in 6D representation
+        P, L, _ = pred_pose.shape
+        pred_pose = matrix_to_rotation_6d(
+            axis_angle_to_matrix(pred_pose.view(P, L, -1, 3))
+        )
+        gt_pose = matrix_to_rotation_6d(axis_angle_to_matrix(gt_pose.view(P, L, -1, 3)))
+
+        pose_loss = self.loss_fn(pred_pose, gt_pose)
+
+        loss = betas_loss * self.weights["betas"] + pose_loss * self.weights["pose"]
+
+        loss_dict = {"betas": betas_loss, "pose": pose_loss}
+
+        return loss, loss_dict
+
+
+class GlobalOrientLoss(nn.Module):
+    def __init__(
+        self,
+        weights: dict,
+        rot_rep: Literal["rotmat", "6d"] = "rotmat",
+        loss_fn: Literal["mse", "l1"] = "mse",
+    ):
+        super().__init__()
+        self.weights = weights
+
+        self.rot_rep = rot_rep
+
+        if loss_fn == "mse":
+            self.loss_fn = partial(F.mse_loss, reduction="mean")
+        elif loss_fn == "l1":
+            self.loss_fn = partial(F.l1_loss, reduction="mean")
+
+    def forward(
+        self, preds_orient_w: torch.Tensor, gt_orient_w: torch.Tensor, Rt: torch.Tensor
+    ) -> tuple[torch.Tensor, dict]:
+        # Transform from axis-angle to chosen rotation representation
+        preds_orient_w = axis_angle_to_matrix(preds_orient_w)
+        gt_orient_w = axis_angle_to_matrix(gt_orient_w)
+
+        if self.rot_rep == "6d":
+            preds_orient_w = matrix_to_rotation_6d(preds_orient_w)
+            gt_orient_w = matrix_to_rotation_6d(gt_orient_w)
+
+        # Loss on world coordinates
+        global_orient_w_loss = self.loss_fn(preds_orient_w, gt_orient_w)
+
+        if self.rot_rep == "6d":
+            preds_orient_w = rotation_6d_to_matrix(preds_orient_w)
+            gt_orient_w = rotation_6d_to_matrix(gt_orient_w)
+
+        # Transform to camera coordinates
+        pred_orient_c = einsum(
+            Rt[..., :3, :3], preds_orient_w.unsqueeze(-3), "... i j, ... j k -> ... i k"
+        )
+
+        gt_orient_c = einsum(
+            Rt[..., :3, :3], gt_orient_w.unsqueeze(-3), "... i j, ... j k -> ... i k"
+        )
+
+        if self.rot_rep == "6d":
+            pred_orient_c = matrix_to_rotation_6d(pred_orient_c)
+            gt_orient_c = matrix_to_rotation_6d(gt_orient_c)
+
+        global_orient_c_loss = self.loss_fn(pred_orient_c, gt_orient_c)
+
+        loss = (
+            global_orient_w_loss * self.weights["global_orient_w"]
+            + global_orient_c_loss * self.weights["global_orient_c"]
+        )
+
+        loss_dict = {
+            "global_orient_w": global_orient_w_loss,
+            "global_orient_c": global_orient_c_loss,
+        }
+
+        return loss, loss_dict
+
+
+def world_to_camera(points_w: torch.Tensor, Rt: torch.Tensor):
+    """
+    Transform 3D points from world coordinates to camera coordinates.
+
+    Args:
+        points_w (torch.Tensor): 3D points in world coordinates of shape (..., C, N, 3).
+        Rt (torch.Tensor): Camera extrinsic matrix of shape (..., C, 3, 4).
+
+    Returns:
+        torch.Tensor: 3D points in camera coordinates of shape (..., C, N, 3).
+    """
+    points_h = torch.cat(
+        [points_w, torch.ones(*points_w.shape[:-1], 1, device=points_w.device)], dim=-1
+    )  # (..., C, N, 4)
+
+    points_c = einsum(
+        Rt, points_h, "... c j i, ... c n i -> ... c n j"
+    )  # (..., C, N, 3)
+
+    return points_c
+
+
+def camera_to_2d(points_c: torch.Tensor, K: torch.Tensor):
+    """
+    Project 3D points in camera coordinates to 2D pixel coordinates.
+
+    Args:
+        points_c (torch.Tensor): 3D points in camera coordinates of shape (..., C, N, 3).
+        K (torch.Tensor): Camera intrinsic matrix of shape (..., C, 3, 3).
+
+    Returns:
+        torch.Tensor: 2D pixel coordinates of shape (..., C, N, 2).
+    """
+    # Perspective projection: points_2d = K @ (points_c / z)
+    # Divide by z-coordinate for perspective projection
+    projected_points = points_c / points_c[..., 2:3]  # (..., C, N, 3)
+
+    # Apply camera intrinsics
+    pixels = einsum(K, projected_points, "... c j i, ... c n i -> ... c n j")
+
+    # Return only x, y coordinates (z should be 1 after normalization)
+    return pixels[..., :2]  # (..., C, N, 2)
+
+
+def normalize_2d_to_img_size(pixels: torch.Tensor, img_height: float, img_width: float):
+    """
+    Normalize pixel coordinates to [0, 1] range based on image dimensions.
+
+    Args:
+        pixels (torch.Tensor): Pixel coordinates of shape (..., 2).
+        img_height (float): Image height in pixels.
+        img_width (float): Image width in pixels.
+
+    Returns:
+        torch.Tensor: Normalized coordinates in [0, 1] range.
+    """
+    normalized = pixels.clone()
+    normalized[..., 0] = normalized[..., 0] / img_width
+    normalized[..., 1] = normalized[..., 1] / img_height
+    return normalized
+
+
+class VertsJointsLoss(nn.Module):
     def __init__(self, weights: dict, smplx: nn.Module):
         super().__init__()
         self.weights = weights
         self.smplx = smplx
+        self.loss_fn = nn.MSELoss(reduction="mean")
 
-    # TODO: verify the correctness
-    def forward(self, preds_c: dict, targets_w: dict, extrinsics: torch.Tensor):
-        # (P, L, C, V/J, 3)
-        pred_verts_c, pred_joints_c = self.smplx(**preds_c)
-        # (P, L, V/J, 3)
-        gt_verts_w, gt_joints_w = self.smplx(**targets_w)
+    def forward(
+        self,
+        preds_w: dict,
+        gt_w: dict,
+        Rt: torch.Tensor,
+        K: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict]:
+        pred_verts_w, pred_joints_w = self.smplx(**preds_w)
+        gt_verts_w, gt_joints_w = self.smplx(**gt_w)
 
-        # Get transformation from camera to world
-        R_c2w = extrinsics[..., :3, :3].mT  # (P, L, C, 3, 3)
-        t_c2w = -einsum(R_c2w, extrinsics[..., :3, 3], "... i j, ... j -> ... i")
-        t = t_c2w.unsqueeze(-2)  # (P, L, C, 1, 3)
+        # World Losses
+        verts_w_loss = self.loss_fn(pred_verts_w, gt_verts_w)
+        joints_w_loss = self.loss_fn(pred_joints_w, gt_joints_w)
 
-        pred_verts_w = einsum(R_c2w, pred_verts_c, "... i j, ... v j -> ... v i") + t
-        pred_joints_w = einsum(R_c2w, pred_joints_c, "... i j, ... v j -> ... v i") + t
-
-        # Expand GT to match Camera dimensions
-        gt_verts_w = gt_verts_w.unsqueeze(2).expand_as(pred_verts_w)
-        gt_joints_w = gt_joints_w.unsqueeze(2).expand_as(pred_joints_w)
-
-        verts_loss = (
-            F.mse_loss(pred_verts_w, gt_verts_w, reduction="mean")
-            * self.weights["verts_w"]
+        # FIXME: device mismatch
+        Rt = Rt.to(pred_verts_w.device)
+        K = K.to(pred_verts_w.device)
+        # Transform to camera coordinates
+        P, L, C = Rt.shape[:3]
+        pred_verts_c = world_to_camera(
+            pred_verts_w.unsqueeze(-3).expand(P, L, C, -1, -1), Rt
         )
-        joints_loss = (
-            F.mse_loss(pred_joints_w, gt_joints_w, reduction="mean")
-            * self.weights["joints_w"]
-        )
-
-        # Convert predicted global orientation to world
-        pred_orient_c = axis_angle_to_matrix(preds_c["global_orient"])
-        pred_orient_w = einsum(R_c2w, pred_orient_c, "... i j, ... j k -> ... i k")
-
-        # Compute MSE over the matyrices
-        gt_orient_w = axis_angle_to_matrix(targets_w["global_orient"])  # (P, L, 3, 3)
-        gt_orient_w = gt_orient_w.unsqueeze(2).expand_as(pred_orient_w)
-
-        orient_loss = (
-            F.mse_loss(pred_orient_w, gt_orient_w, reduction="mean")
-            * self.weights["global_orient_w"]
+        gt_verts_c = world_to_camera(
+            gt_verts_w.unsqueeze(-3).expand(P, L, C, -1, -1), Rt
         )
 
-        loss = verts_loss + joints_loss + orient_loss
+        pred_joints_c = world_to_camera(
+            pred_joints_w.unsqueeze(-3).expand(P, L, C, -1, -1), Rt
+        )
+        gt_joints_c = world_to_camera(
+            gt_joints_w.unsqueeze(-3).expand(P, L, C, -1, -1), Rt
+        )
+
+        pred_root_c = pred_joints_c[..., [11, 12], :].mean(-2, keepdim=True)
+        gt_root_c = gt_joints_c[..., [11, 12], :].mean(-2, keepdim=True)
+
+        # Root aligned vertices and joints in camera coordinates
+        pred_ra_verts_c = pred_verts_c - pred_root_c
+        gt_ra_verts_c = gt_verts_c - gt_root_c
+
+        pred_ra_joints_c = pred_joints_c - pred_root_c
+        gt_ra_joints_c = gt_joints_c - gt_root_c
+
+        # Root Aligned Losses
+        ra_verts_c_loss = self.loss_fn(pred_ra_verts_c, gt_ra_verts_c)
+        ra_joints_c_loss = self.loss_fn(pred_ra_joints_c, gt_ra_joints_c)
+
+        # Project to 2D
+        z_threshold = 0.1
+
+        # Create masks for points too close to camera (behind or very close)
+        verts_mask = gt_verts_c[..., 2] > z_threshold
+        joints_mask = gt_joints_c[..., 2] > z_threshold
+
+        # Clamp z-coordinates to prevent division by zero/near-zero in projection
+        # Using torch.cat with clamped z-coordinate (no in-place ops, preserves gradients)
+        pred_verts_c_clamped = torch.cat(
+            [pred_verts_c[..., :2], pred_verts_c[..., 2:3].clamp(min=z_threshold)],
+            dim=-1,
+        )
+        pred_joints_c_clamped = torch.cat(
+            [pred_joints_c[..., :2], pred_joints_c[..., 2:3].clamp(min=z_threshold)],
+            dim=-1,
+        )
+
+        gt_verts_c_clamped = torch.cat(
+            [gt_verts_c[..., :2], gt_verts_c[..., 2:3].clamp(min=z_threshold)], dim=-1
+        )
+        gt_joints_c_clamped = torch.cat(
+            [gt_joints_c[..., :2], gt_joints_c[..., 2:3].clamp(min=z_threshold)], dim=-1
+        )
+
+        pred_verts_2d = camera_to_2d(pred_verts_c_clamped, K)
+        gt_verts_2d = camera_to_2d(gt_verts_c_clamped, K)
+
+        pred_joints_2d = camera_to_2d(pred_joints_c_clamped, K)
+        gt_joints_2d = camera_to_2d(gt_joints_c_clamped, K)
+
+        # Normalize 2D coordinates to [0, 1] range to make loss scale-invariant
+        # Extract image dimensions from intrinsics (2*cx ≈ width, 2*cy ≈ height)
+        img_width = K[..., 0, 2] * 2  # (..., C)
+        img_height = K[..., 1, 2] * 2  # (..., C)
+        img_size = torch.stack([img_width, img_height], dim=-1)[
+            ..., None, :
+        ]  # (..., C, 1, 2)
+
+        # Normalize coordinates by dividing by image dimensions (gradients flow properly)
+        pred_verts_2d_norm = pred_verts_2d / img_size
+        gt_verts_2d_norm = gt_verts_2d / img_size
+        pred_joints_2d_norm = pred_joints_2d / img_size
+        gt_joints_2d_norm = gt_joints_2d / img_size
+
+        # 2D Losses - only compute for valid points (far enough from camera)
+        # Using normalized coordinates [0, 1] makes the loss comparable to other losses
+        verts_2d_loss = (
+            F.mse_loss(pred_verts_2d_norm, gt_verts_2d_norm, reduction="none")
+            * verts_mask[..., None]
+        ).mean()
+
+        joints_2d_loss = (
+            F.mse_loss(pred_joints_2d_norm, gt_joints_2d_norm, reduction="none")
+            * joints_mask[..., None]
+        ).mean()
+
         loss_dict = {
-            "verts_w": verts_loss,
-            "joints_w": joints_loss,
-            "global_orient_w": orient_loss,
+            "verts_w": verts_w_loss,
+            "joints_w": joints_w_loss,
+            "ra_verts_c": ra_verts_c_loss,
+            "ra_joints_c": ra_joints_c_loss,
+            "verts_2d": verts_2d_loss,
+            "joints_2d": joints_2d_loss,
+        }
+
+        loss = (
+            verts_w_loss * self.weights["verts_w"]
+            + joints_w_loss * self.weights["joints_w"]
+            + ra_verts_c_loss * self.weights["ra_verts_c"]
+            + ra_joints_c_loss * self.weights["ra_joints_c"]
+            + verts_2d_loss * self.weights["verts_2d"]
+            + joints_2d_loss * self.weights["joints_2d"]
+        )
+
+        return loss, loss_dict
+
+
+class HMRLoss(nn.Module):
+    def __init__(self, weights: dict, smplx: nn.Module):
+        super().__init__()
+        self.smplx = smplx
+        self.weights = weights
+
+        self.transl_loss = TranslationLoss(weights)
+        self.global_orient_loss = GlobalOrientLoss(weights)
+        self.betas_pose_loss = BetasPoseLoss(weights)
+        self.verts_joints_loss = VertsJointsLoss(weights, smplx)
+        self.iprd = InterDistanceLoss(weights, smplx)
+
+    def forward(
+        self,
+        preds: dict,
+        targets: dict,
+        Rt: torch.Tensor,
+        K: torch.Tensor,
+        ptr: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict]:
+        # Translation Loss
+        transl_loss, transl_dict = self.transl_loss(preds["transl"], targets["transl"])
+
+        # Global Orientation Loss
+        orient_loss, orient_dict = self.global_orient_loss(
+            preds["global_orient"], targets["global_orient"], Rt
+        )
+
+        # Betas and Pose Loss
+        betas_pose_loss, betas_pose_dict = self.betas_pose_loss(
+            preds["betas"],
+            targets["betas"],
+            preds["body_pose"],
+            targets["body_pose"],
+        )
+
+        # Vertices and Joints Loss
+        verts_joints_loss, verts_joints_dict = self.verts_joints_loss(
+            preds, targets, Rt, K
+        )
+
+        # Inter-Person Root Distance Loss
+        iprd_loss, iprd_dict = self.iprd(preds, targets, ptr)
+
+        loss = (
+            transl_loss + orient_loss + betas_pose_loss + verts_joints_loss + iprd_loss
+        )
+
+        loss_dict = {
+            **transl_dict,
+            **orient_dict,
+            **betas_pose_dict,
+            **verts_joints_dict,
+            **iprd_dict,
         }
 
         return loss, loss_dict
