@@ -1,0 +1,148 @@
+from dataclasses import dataclass
+from typing import Literal, Optional
+
+import torch
+import torch.nn as nn
+from timm.models.vision_transformer import Mlp
+
+from src.models.decoder import MVRoPEDecoder
+from src.models.heads import CameraHead, SMPLXHead
+
+
+@dataclass
+class MVHMRConfig:
+    """Configuration class for MVHMR (Multi-view Human Mesh Recovery) model.
+
+    This configuration defines the architecture and parameters for a multi-view human mesh
+    recovery model that processes multi-view 2D keypoints, camera parameters, and image
+    features to predict SMPL-X body parameters.
+    """
+
+    # Input dimensions
+    kps_dim: int = 17 * 2
+    cliff_dim: int = 3
+    imgfeat_dim: int = 1024
+    embedding_dim: int = 512
+    max_len: int = 10000
+
+    # Decoder Parameters
+    decoder_layers: int = 6
+    num_heads: int = 8
+    mlp_ratio: float = 4.0
+    dropout: float = 0.1
+    drop_path_rate: float = 0.1
+
+    # SMPL-X Head Parameters
+    pose_dim: int = 55 * 6
+    orient_dim: int = 6
+    betas_dim: int = 10
+    expression_dim: int = 10
+
+    # Camera Head Parameters
+    camera_dim: int = 3
+    camera_hidden_dim: int = 256
+    camera_prediction_mode: Literal["world_direct", "weak_perspective"] = "world_direct"
+    temporal_consistency: bool = False
+    temporal_kernel_size: int = 5
+
+
+class Encoder(nn.Module):
+    def __init__(self, config: MVHMRConfig):
+        super().__init__()
+        self.cfg = config
+        self.kps_encoder = Mlp(in_features=self.cfg.kps_dim, out_features=self.cfg.embedding_dim)
+        self.cliffcam_encoder = Mlp(in_features=self.cfg.cliff_dim, out_features=self.cfg.embedding_dim)
+        self.img_encoder = nn.Sequential(
+            nn.LayerNorm(self.cfg.imgfeat_dim),
+            Mlp(in_features=self.cfg.imgfeat_dim, out_features=self.cfg.embedding_dim),
+        )
+
+    def forward(self, keypoints: torch.Tensor, cliffcam: torch.Tensor, imgfeat: torch.Tensor):
+        P, L, C, J, D = keypoints.shape
+        assert J == 17 and D == 3
+        visible_mask = keypoints[..., [2]] > 0.5
+        keypoints[~visible_mask[..., 0]] = 0
+
+        kps_token = self.kps_encoder(keypoints[..., :2].reshape(P, L, C, -1))
+        cliff_token = self.cliffcam_encoder(cliffcam)
+        img_token = self.img_encoder(imgfeat)
+
+        query_token = kps_token + cliff_token
+        context = img_token
+        return query_token, context
+
+
+class MainDecoder(nn.Module):
+    def __init__(self, config: MVHMRConfig):
+        super().__init__()
+        self.cfg = config
+        self.decoder = MVRoPEDecoder(
+            num_layers=self.cfg.decoder_layers,
+            token_dim=self.cfg.embedding_dim,
+            context_dim=self.cfg.embedding_dim,
+            num_heads=self.cfg.num_heads,
+            mlp_ratio=self.cfg.mlp_ratio,
+            dropout=self.cfg.dropout,
+            drop_path_rate=self.cfg.drop_path_rate,
+        )
+
+    def forward(self, queries, context, E, K, img_size):
+        return self.decoder(queries=queries, context=context, E=E, K=K, img_size=img_size)
+
+
+class PredictionHeads(nn.Module):
+    def __init__(self, config: MVHMRConfig):
+        super().__init__()
+        self.cfg = config
+        self.smplx_head = SMPLXHead(
+            token_dim=self.cfg.embedding_dim,
+            betas_dim=self.cfg.betas_dim,
+            pose_dim=55,
+            expression_dim=self.cfg.expression_dim,
+            dropout=self.cfg.dropout,
+        )
+        self.camera_head = CameraHead(
+            token_dim=self.cfg.embedding_dim,
+            hidden_dim=self.cfg.camera_hidden_dim,
+            dropout=self.cfg.dropout,
+            temporal_consistency=self.cfg.temporal_consistency,
+            temporal_kernel_size=self.cfg.temporal_kernel_size,
+            prediction_mode=self.cfg.camera_prediction_mode,
+        )
+
+    def forward(self, out_tokens):
+        smplx_pred = self.smplx_head(out_tokens)
+        camera_pred = self.camera_head(out_tokens)
+        return {"smplx": smplx_pred, "camera": camera_pred}
+
+
+class MVHMR(nn.Module):
+    """MVHMR (Multi-view Human Mesh Recovery)."""
+
+    def __init__(self, config: Optional[MVHMRConfig] = None, **kwargs):
+        super().__init__()
+        if not config:
+            self.cfg = MVHMRConfig(**kwargs)
+        else:
+            self.cfg = config
+            for key, value in kwargs.items():
+                if hasattr(self.cfg, key):
+                    setattr(self.cfg, key, value)
+
+        self.encoder = Encoder(self.cfg)
+        self.decoder = MainDecoder(self.cfg)
+        self.prediction_heads = PredictionHeads(self.cfg)
+
+    def forward(
+        self,
+        keypoints: torch.Tensor,
+        cliffcam: torch.Tensor,
+        imgfeat: torch.Tensor,
+        E: torch.Tensor = None,
+        K: torch.Tensor = None,
+        img_size: torch.Tensor = None,
+    ):
+        query_token, context = self.encoder(keypoints, cliffcam, imgfeat)
+        out_tokens = self.decoder(query_token, context, E, K, img_size)
+        output = self.prediction_heads(out_tokens)
+        return output

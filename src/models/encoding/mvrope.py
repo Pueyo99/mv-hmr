@@ -129,7 +129,156 @@ def _compute_projective_matrices(
 
 
 class MVRoPE(nn.Module):
-    """Multi-View Rotary Positional Encoding for Multi-Head Attention."""
+    """Multi-View Rotary Positional Encoding module (without attention).
+
+    This module provides the positional encoding logic for multi-view temporal data,
+    combining PRoPE (camera-aware) and RoPE (temporal) encodings. It can be used
+    in both self-attention and cross-attention scenarios.
+
+    The encoding splits each head dimension in half:
+    - First half: PRoPE (Projective Positional Encoding) for camera geometry
+    - Second half: RoPE (Rotary Positional Encoding) for temporal modeling
+
+    Args:
+        head_dim: Dimension per attention head (must be divisible by 8)
+    """
+
+    def __init__(self, head_dim: int):
+        super().__init__()
+        self.head_dim = head_dim
+
+        # Validate dimension constraints
+        assert head_dim % 8 == 0, (
+            f"head_dim ({head_dim}) must be divisible by 8 for PRoPE encoding."
+        )
+
+        # Pre-cache the RoPE frequency encoding for temporal dimension
+        rope_encoding = _get_rope_encoding(head_dim // 2)
+        self.register_buffer("rope_encoding", rope_encoding, False)
+
+    def apply_to_q(
+        self, q: torch.Tensor, projective_matrix: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply positional encoding to queries.
+
+        Args:
+            q: Query tensor of shape (P, H, C, L, D) where D = head_dim
+            projective_matrix: P^T matrix of shape (P, C, 4, 4)
+
+        Returns:
+            Encoded queries of same shape
+        """
+        P, H, C, L, D = q.shape
+
+        # Split: first half (PRoPE), second half (RoPE)
+        q_cam_part = q[..., : self.head_dim // 2]
+        q_temp_part = q[..., self.head_dim // 2 :]
+
+        # Apply RoPE to temporal part
+        q_rope = _apply_rotary_emb(self.rope_encoding[:L], q_temp_part, seq_dim=-2)
+
+        # Validate dimension for PRoPE
+        assert (D // 2) % 4 == 0, (
+            f"D//2 must be divisible by 4 for PRoPE, got D//2={D // 2}"
+        )
+
+        # Apply PRoPE to camera part
+        # Note: projective_matrix has shape (P, L, C, 4, 4) with temporal dimension
+        q_prope = einsum(
+            projective_matrix,
+            rearrange(q_cam_part, "p h c l (d4 i) -> p h c l d4 i", i=4),
+            "p l c i j, p h c l d4 j -> p h c l d4 i",
+        )
+
+        q_prope = rearrange(q_prope, "p h c l d4 i -> p h c l (d4 i)")
+
+        # Combine PRoPE and RoPE
+        q_combined = torch.cat([q_prope, q_rope], dim=-1)
+
+        return q_combined
+
+    def apply_to_kv(
+        self, kv: torch.Tensor, projective_matrix: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply positional encoding to keys or values.
+
+        Args:
+            kv: Key/Value tensor of shape (P, H, C, L, D) where D = head_dim
+            projective_matrix: P^(-1) matrix of shape (P, C, 4, 4)
+
+        Returns:
+            Encoded tensor of same shape
+        """
+        P, H, C, L, D = kv.shape
+
+        # Split: first half (PRoPE), second half (RoPE)
+        kv_cam_part = kv[..., : self.head_dim // 2]
+        kv_temp_part = kv[..., self.head_dim // 2 :]
+
+        # Apply RoPE to temporal part
+        kv_rope = _apply_rotary_emb(self.rope_encoding[:L], kv_temp_part, seq_dim=-2)
+
+        # Apply PRoPE to camera part
+        # Note: projective_matrix has shape (P, L, C, 4, 4) with temporal dimension
+        kv_prope = einsum(
+            projective_matrix,
+            rearrange(kv_cam_part, "p h c l (d4 i) -> p h c l d4 i", i=4),
+            "p l c i j, p h c l d4 j -> p h c l d4 i",
+        )
+
+        kv_prope = rearrange(kv_prope, "p h c l d4 i -> p h c l (d4 i)")
+
+        # Combine PRoPE and RoPE
+        kv_combined = torch.cat([kv_prope, kv_rope], dim=-1)
+
+        return kv_combined
+
+    def apply_to_o(
+        self, o: torch.Tensor, projective_matrix: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply inverse positional encoding to attention output.
+
+        Args:
+            o: Output tensor of shape (P, H, C, L, D) where D = head_dim
+            projective_matrix: P matrix of shape (P, C, 4, 4)
+
+        Returns:
+            Decoded tensor of same shape
+        """
+        P, H, C, L, D = o.shape
+
+        # Split: first half (PRoPE), second half (RoPE)
+        o_cam_part = o[..., : self.head_dim // 2]
+        o_temp_part = o[..., self.head_dim // 2 :]
+
+        # Apply inverse temporal RoPE
+        o_rope = _apply_rotary_emb(
+            self.rope_encoding[:L], o_temp_part, seq_dim=-2, inverse=True
+        )
+
+        # Apply inverse PRoPE
+        # Note: projective_matrix has shape (P, L, C, 4, 4) with temporal dimension
+        o_prope = einsum(
+            projective_matrix,
+            rearrange(o_cam_part, "p h c l (d4 i) -> p h c l d4 i", i=4),
+            "p l c i j, p h c l d4 j -> p h c l d4 i",
+        )
+
+        o_prope = rearrange(o_prope, "p h c l d4 i -> p h c l (d4 i)")
+
+        # Combine PRoPE and RoPE
+        o_combined = torch.cat([o_prope, o_rope], dim=-1)
+
+        return o_combined
+
+
+class MVRoPEAttention(nn.Module):
+    """Multi-View Rotary Positional Encoding for Multi-Head Attention.
+
+    This combines MVRoPE positional encoding with multi-head attention,
+    providing a complete self-attention or cross-attention layer with
+    multi-view temporal positional encoding.
+    """
 
     def __init__(self, latent_dim: int, n_heads: int, dropout: float = 0.1):
         super().__init__()
@@ -152,118 +301,8 @@ class MVRoPE(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.out_fc = nn.Linear(self.latent_dim, self.latent_dim)
 
-        # Pre-cache the RoPE frequency encoding
-        rope_encoding = _get_rope_encoding(self.head_dim // 2)
-        self.register_buffer("rope_encoding", rope_encoding, False)
-
-    def apply_to_q(
-        self, q: torch.Tensor, projective_matrix: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Apply positional encoding to queries.
-
-        Args:
-            q: Query tensor of shape (P, H, C, L, D)
-
-        Returns:
-            Encoded queries of same shape
-        """
-        P, H, C, L, D = q.shape
-
-        # Split: first half (PRoPE), second half (RoPE)
-        q_cam_part = q[..., : self.head_dim // 2]
-        q_temp_part = q[..., self.head_dim // 2 :]
-
-        q_rope = _apply_rotary_emb(self.rope_encoding[:L], q_temp_part, seq_dim=-2)
-
-        # Validate dimension for PRoPE
-        assert (D // 2) % 4 == 0, (
-            f"D//2 must be divisible by 4 for PRoPE, got D//2={D // 2}"
-        )
-
-        q_prope = einsum(
-            projective_matrix,
-            rearrange(q_cam_part, "p h c l (d4 i) -> p h c l d4 i", i=4),
-            "p c i j , p h c l d4 j -> p h c l d4 i",
-        )
-
-        q_prope = rearrange(q_prope, "p h c l d4 i -> p h c l (d4 i)")
-
-        q_combined = torch.cat([q_prope, q_rope], dim=-1)
-
-        return q_combined
-
-    def apply_to_kv(
-        self, kv: torch.Tensor, projective_matrix: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Apply positional encoding to keys or values.
-
-        Args:
-            kv: Key/Value tensor of shape (P, H, C, L, D)
-
-        Returns:
-            Encoded tensor of same shape
-        """
-        P, H, C, L, D = kv.shape
-
-        # Split: first half (PRoPE), second half (RoPE)
-        kv_cam_part = kv[..., : self.head_dim // 2]
-        kv_temp_part = kv[..., self.head_dim // 2 :]
-
-        kv_rope = _apply_rotary_emb(self.rope_encoding[:L], kv_temp_part, seq_dim=-2)
-
-        kv_prope = einsum(
-            projective_matrix,
-            rearrange(
-                kv_cam_part,
-                "p h c l (d4 i) -> p h c l d4 i",
-                i=4,
-            ),
-            "p c i j , p h c l d4 j -> p h c l d4 i",
-        )
-
-        kv_prope = rearrange(kv_prope, "p h c l d4 i -> p h c l (d4 i)")
-
-        kv_combined = torch.cat([kv_prope, kv_rope], dim=-1)
-
-        return kv_combined
-
-    def apply_to_o(
-        self, o: torch.Tensor, projective_matrix: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Apply inverse positional encoding to attention output.
-
-        Args:
-            o: Output tensor of shape (P, H, C, L, D)
-
-        Returns:
-            Decoded tensor of same shape
-        """
-        P, H, C, L, D = o.shape
-
-        # Split: first half (PRoPE), second half (RoPE)
-        o_cam_part = o[..., : self.head_dim // 2]
-        o_temp_part = o[..., self.head_dim // 2 :]
-
-        # Apply inverse temporal RoPE (note: RoPE is self-inverse in attention)
-        # For output, we apply the inverse by negating the sine component
-        o_rope = _apply_rotary_emb(
-            self.rope_encoding[:L], o_temp_part, seq_dim=-2, inverse=True
-        )
-
-        o_prope = einsum(
-            projective_matrix,
-            rearrange(o_cam_part, "p h c l (d4 i) -> p h c l d4 i", i=4),
-            "p c i j , p h c l d4 j -> p h c l d4 i",
-        )
-
-        o_prope = rearrange(o_prope, "p h c l d4 i -> p h c l (d4 i)")
-
-        o_combined = torch.cat([o_prope, o_rope], dim=-1)
-
-        return o_combined
+        # Use the standalone MVRoPE module
+        self.mvrope = MVRoPE(self.head_dim)
 
     def forward(
         self,
@@ -271,17 +310,18 @@ class MVRoPE(nn.Module):
         E: torch.Tensor,
         K: torch.Tensor,
         img_size: torch.Tensor,
+        context: torch.Tensor = None,
         attn_mask: torch.Tensor = None,
         key_padding_mask: torch.Tensor = None,
     ) -> torch.Tensor:
-        """
-        Apply multi-view temporal positional encoding and compute attention.
+        """Apply multi-view temporal positional encoding and compute attention.
 
         Args:
             x: Input tensor of shape (N, L, C, D)
             E: Camera extrinsics of shape (N, C, 3, 4)
             K: Camera intrinsics of shape (N, C, 3, 3)
             img_size: Image size tensor of shape (N, C, 2)
+            context: Optional context tensor of shape (N, L, C, D) for cross-attention
             attn_mask: Optional attention mask of shape (C*L, C*L) or broadcastable
             key_padding_mask: Optional padding mask (currently not implemented)
 
@@ -294,8 +334,15 @@ class MVRoPE(nn.Module):
         assert E.shape == (N, C, 3, 4)
         assert K.shape == (N, C, 3, 3)
 
-        q, k, v = self.query(x), self.key(x), self.value(x)
+        # If context is provided, use it for keys and values (cross-attention)
+        if context is not None:
+            q = self.query(x)
+            k, v = self.key(context), self.value(context)
+        else:
+            # Self-attention
+            q, k, v = self.query(x), self.key(x), self.value(x)
 
+        # Reshape to multi-head: (N, L, C, D) -> (N, H, C, L, Dh)
         q = q.reshape(N, L, C, self.n_heads, -1).transpose(1, 3)
         k = k.reshape(N, L, C, self.n_heads, -1).transpose(1, 3)
         v = v.reshape(N, L, C, self.n_heads, -1).transpose(1, 3)
@@ -306,10 +353,10 @@ class MVRoPE(nn.Module):
         # Prepare projective matrices
         P, P_T, P_inv = _compute_projective_matrices(E, K, img_size)
 
-        # Apply positional encodings
-        q_encoded = self.apply_to_q(q, P_T)
-        k_encoded = self.apply_to_kv(k, P_inv)
-        v_encoded = self.apply_to_kv(v, P_inv)
+        # Apply MVRoPE positional encodings
+        q_encoded = self.mvrope.apply_to_q(q, P_T)
+        k_encoded = self.mvrope.apply_to_kv(k, P_inv)
+        v_encoded = self.mvrope.apply_to_kv(v, P_inv)
 
         # Reshape for attention: (N, H, C, L, D) -> (N*H, C*L, D)
         # This fuses temporal and camera dimensions, allowing attention across both
@@ -326,7 +373,7 @@ class MVRoPE(nn.Module):
         out = rearrange(out_flat, "(n h) (c l) d -> n h c l d", n=N, h=H, c=C, l=L)
 
         # Apply inverse encoding
-        out = self.apply_to_o(out, P)
+        out = self.mvrope.apply_to_o(out, P)
 
         # Combine heads and project
         out = rearrange(out, "n h c l d -> n l c (h d)")
