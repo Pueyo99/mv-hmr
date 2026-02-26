@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from timm.models.vision_transformer import Mlp
 
-from src.models.decoder import MVRoPEDecoder
+from src.models.decoders.mvrope import MVRoPEDecoder
 from src.models.heads import CameraHead, SMPLXHead
 
 
@@ -32,6 +32,14 @@ class MVHMRConfig:
     dropout: float = 0.1
     drop_path_rate: float = 0.1
 
+    # Decoder type selection
+    decoder_type: Literal["transformer", "mvv_scan"] = "mvv_scan"
+
+    # SSM parameters (used by mvv_scan)
+    mamba_d_state: int = 16
+    mamba_d_conv: int = 4
+    ssm_ratio: float = 2.0
+
     # SMPL-X Head Parameters
     pose_dim: int = 55 * 6
     orient_dim: int = 6
@@ -50,14 +58,20 @@ class Encoder(nn.Module):
     def __init__(self, config: MVHMRConfig):
         super().__init__()
         self.cfg = config
-        self.kps_encoder = Mlp(in_features=self.cfg.kps_dim, out_features=self.cfg.embedding_dim)
-        self.cliffcam_encoder = Mlp(in_features=self.cfg.cliff_dim, out_features=self.cfg.embedding_dim)
+        self.kps_encoder = Mlp(
+            in_features=self.cfg.kps_dim, out_features=self.cfg.embedding_dim
+        )
+        self.cliffcam_encoder = Mlp(
+            in_features=self.cfg.cliff_dim, out_features=self.cfg.embedding_dim
+        )
         self.img_encoder = nn.Sequential(
             nn.LayerNorm(self.cfg.imgfeat_dim),
             Mlp(in_features=self.cfg.imgfeat_dim, out_features=self.cfg.embedding_dim),
         )
 
-    def forward(self, keypoints: torch.Tensor, cliffcam: torch.Tensor, imgfeat: torch.Tensor):
+    def forward(
+        self, keypoints: torch.Tensor, cliffcam: torch.Tensor, imgfeat: torch.Tensor
+    ):
         P, L, C, J, D = keypoints.shape
         assert J == 17 and D == 3
         visible_mask = keypoints[..., [2]] > 0.5
@@ -76,7 +90,9 @@ class MainDecoder(nn.Module):
     def __init__(self, config: MVHMRConfig):
         super().__init__()
         self.cfg = config
-        self.decoder = MVRoPEDecoder(
+
+        # Common kwargs shared by all decoders
+        _base_kwargs = dict(
             num_layers=self.cfg.decoder_layers,
             token_dim=self.cfg.embedding_dim,
             context_dim=self.cfg.embedding_dim,
@@ -86,8 +102,24 @@ class MainDecoder(nn.Module):
             drop_path_rate=self.cfg.drop_path_rate,
         )
 
+        if self.cfg.decoder_type == "mvv_scan":
+            from src.models.decoders.mvv import MVVScanDecoder
+
+            self.decoder = MVVScanDecoder(
+                **_base_kwargs,
+                d_state=self.cfg.mamba_d_state,
+                ssm_ratio=self.cfg.ssm_ratio,
+                d_conv=self.cfg.mamba_d_conv,
+            )
+        else:
+            self.decoder = MVRoPEDecoder(
+                **_base_kwargs,
+            )
+
     def forward(self, queries, context, E, K, img_size):
-        return self.decoder(queries=queries, context=context, E=E, K=K, img_size=img_size)
+        return self.decoder(
+            queries=queries, context=context, E=E, K=K, img_size=img_size
+        )
 
 
 class PredictionHeads(nn.Module):

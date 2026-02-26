@@ -45,6 +45,11 @@ model:
   mlp_ratio: 4.0
   dropout: 0.1
   imgfeat_dim: 1024
+  decoder_type: mvv_scan  # "transformer" or "mvv_scan"
+  # SSM parameters (used by mvv_scan)
+  mamba_d_state: 16
+  mamba_d_conv: 4
+  ssm_ratio: 2.0
 
 weights:
   ra_joints_c: 500.

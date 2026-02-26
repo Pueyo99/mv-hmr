@@ -3,17 +3,10 @@ from typing import Literal, Optional
 
 import torch
 import torch.nn as nn
-from pytorch3d.transforms import matrix_to_axis_angle, rotation_6d_to_matrix
 from timm.models.vision_transformer import Mlp
 
-from src.models.aggregate import (
-    BetasBiLSTMAggregation,
-    MeanAggregation,
-    PoseBiLSTMAggregation,
-)
-from src.models.decoder import MVRoPEDecoder
+from src.models.decoders import MVRoPEDecoder
 from src.models.heads import CameraHead, SMPLXHead
-from src.utils.net import zero_module
 
 
 @dataclass
