@@ -2,10 +2,15 @@
 defaults:
   - _self_
   #- override hydra/job_logging: colorlog
-  # - datasets: 
-  #   - bedlam
-  #   - threedpw
-  #   - h36m
+
+datasets:
+  chi3d:
+    root: /mnt/gpid08/users/jorge.pueyo/chi3d/
+    enabled: true
+  harmony4d:
+    root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
+    enabled: true
+    subsample_cameras: 4
 
 wandb:
   enabled: true

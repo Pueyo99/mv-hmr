@@ -50,14 +50,22 @@ class CHI3Dataset(Dataset):
 
     def __getitem__(self, idx):
         sequence_name = self.sequences[idx]
-        data = torch.load(self.data_dir / f"{sequence_name}.pt")
+        data = torch.load(
+            self.data_dir / f"{sequence_name}.pt",
+            map_location="cpu",
+            weights_only=False,
+        )
 
-        imgfeat = torch.load(self.imgfeat_dir / f"{sequence_name}.pt")
+        imgfeat = torch.load(
+            self.imgfeat_dir / f"{sequence_name}.pt",
+            map_location="cpu",
+            weights_only=False,
+        ).detach()
 
         P, L, C = imgfeat.shape[:3]
 
-        # Limit sequence length for train and val splits
-        length = L if self.split == "test" or L <= self.max_len else self.max_len
+        # Limit sequence length
+        length = L if L <= self.max_len else self.max_len
 
         imgfeat = imgfeat[:, :length]
 
@@ -80,7 +88,11 @@ class CHI3Dataset(Dataset):
         )
         smpl_params_c["betas"] = smpl_params_w["betas"].unsqueeze(2).repeat(1, 1, C, 1)
 
-        verts_3d_c, joints_3d_c = self.bm(**smpl_params_c)
+        bm_kwargs = {
+            k: smpl_params_c[k]
+            for k in ["body_pose", "global_orient", "transl", "betas"]
+        }
+        verts_3d_c, joints_3d_c = self.bm(**bm_kwargs)
 
         joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)
 
@@ -128,6 +140,14 @@ class CHI3Dataset(Dataset):
             mask=mask,
             img_size=img_size,
         )
+
+        for key, item in data:
+            if isinstance(item, torch.Tensor):
+                data[key] = item.detach()
+            elif isinstance(item, dict):
+                for k in item:
+                    if isinstance(item[k], torch.Tensor):
+                        item[k] = item[k].detach()
 
         return data
 
