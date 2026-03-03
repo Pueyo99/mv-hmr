@@ -317,6 +317,7 @@ class Trainer:
             targets=inputs["smpl_params_w"],
             Rt=inputs["extrinsics"],
             K=inputs["intrinsics"],
+            mask=inputs.get("mask", None),
         )
 
         return loss, loss_dict

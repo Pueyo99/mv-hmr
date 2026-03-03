@@ -14,7 +14,10 @@ from omegaconf import DictConfig, OmegaConf
 from schedulefree import AdamWScheduleFree
 from torch_geometric.loader import DataLoader
 
-from src.datasets import CHI3Dataset
+# Prevent DataLoader multiprocessing from running out of file descriptors (ancdata error)
+torch.multiprocessing.set_sharing_strategy("file_system")
+
+from src.datasets import CHI3Dataset, Harmony4DDataset, InterleavedLoader
 from src.smplx_loss import SMPLXLoss
 from src.metrics import SMPLMetric
 from src.models.mvhmr import MVHMR
@@ -86,29 +89,46 @@ def build_scheduler(
     )
 
 
-def build_dataloader(cfg: DictConfig, split: str) -> DataLoader:
-    """Create data loader for specified split.
+def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
+    """Create interleaved data loader from all enabled datasets.
 
     Args:
         cfg: Configuration object
         split: Dataset split ('train' or 'val')
 
     Returns:
-        DataLoader
+        InterleavedLoader wrapping per-dataset DataLoaders
     """
-    dataset = CHI3Dataset(root="/mnt/gpid08/users/jorge.pueyo/chi3d/", split=split)
-
     batch_size = cfg.train.batch_size if split == "train" else cfg.val.batch_size
-
-    return DataLoader(
-        dataset,
+    loader_kwargs = dict(
         batch_size=batch_size,
         num_workers=cfg.train.num_workers,
         shuffle=(split == "train"),
         pin_memory=False,
-        persistent_workers=False,  # Disable to prevent hanging in multi-GPU
+        persistent_workers=False,
         prefetch_factor=2 if cfg.train.num_workers > 0 else None,
     )
+
+    loaders = {}
+
+    if cfg.datasets.chi3d.enabled:
+        chi3d = CHI3Dataset(root=cfg.datasets.chi3d.root, split=split)
+        loaders["chi3d"] = DataLoader(chi3d, **loader_kwargs)
+        log.info(f"CHI3D {split}: {len(chi3d)} sequences")
+
+    if cfg.datasets.harmony4d.enabled:
+        if split in ["train"]:
+            sub_cam = cfg.datasets.harmony4d.get("subsample_cameras", 0)
+            h4d = Harmony4DDataset(
+                root=cfg.datasets.harmony4d.root, split=split, subsample_cameras=sub_cam
+            )
+            loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs)
+            log.info(f"Harmony4D {split}: {len(h4d)} sequences")
+
+    if not loaders:
+        raise ValueError("No datasets enabled in config")
+
+    return InterleavedLoader(loaders)
 
 
 def log_metrics(
@@ -205,18 +225,18 @@ def main(cfg: DictConfig) -> None:
     (
         model,
         optimizer,
-        train_loader,
-        val_loader,
         scheduler,
         metrics,
     ) = accelerator.prepare(
         model,
         optimizer,
-        train_loader,
-        val_loader,
         scheduler,
         metrics,
     )
+
+    # Prepare DataLoaders inside InterleavedLoaders separately
+    train_loader.prepare(accelerator)
+    val_loader.prepare(accelerator)
 
     # Initialize trainer
     log.info("Initializing trainer...")
