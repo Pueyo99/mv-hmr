@@ -4,13 +4,25 @@ defaults:
   #- override hydra/job_logging: colorlog
 
 datasets:
-  chi3d:
-    root: /mnt/gpid08/users/jorge.pueyo/chi3d/
-    enabled: true
-  harmony4d:
-    root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
-    enabled: true
-    subsample_cameras: 4
+  train:
+    chi3d:
+      root: /mnt/gpid08/users/jorge.pueyo/chi3d/
+      enabled: true
+    harmony4d:
+      root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
+      enabled: true
+      subsample_cameras: 4
+    h36m:
+      root: /mnt/gpid08/users/jorge.pueyo/h36m/
+      enabled: false
+  val:
+    harmony4d:
+      root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
+      enabled: true
+      subsample_cameras: 4
+    h36m:
+      root: /mnt/gpid08/users/jorge.pueyo/h36m/
+      enabled: false
 
 wandb:
   enabled: true
@@ -33,7 +45,7 @@ train:
     eps: 1e-5
   grad_clip: 3.0
   num_workers: 8 
-  checkpoint_freq: 10
+  checkpoint_freq: 1000
   seed: 42
   resume_from: null
 

@@ -9,9 +9,20 @@ experiment:
 eval:
   checkpoint: outputs/cross_attn_6layer_chi3d/cross_attn_6layer_chi3d/checkpoints/best  # Path to checkpoint directory (required, set via CLI or update here)
   output_dir: predictions/${experiment.name}  # Directory to save predictions
-  dataset_root: /mnt/gpid08/users/jorge.pueyo/chi3d/  # Root directory of CHI3D dataset
   split: val 
   max_len: 1000
+  batch_size: 1  # Batch size for evaluation
+  num_workers: 4  # Number of workers for data loading
+
+datasets:
+  test:
+    harmony4d:
+      root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
+      enabled: true
+      subsample_cameras: 4
+    h36m:
+      root: /mnt/gpid08/users/jorge.pueyo/h36m/
+      enabled: false
   batch_size: 1  # Batch size for evaluation
   num_workers: 4  # Number of workers for data loading
 

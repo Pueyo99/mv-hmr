@@ -1,14 +1,10 @@
 from pathlib import Path
-import pickle as pkl
 from typing import Literal
 
-import supervision as sv
 import torch
-import gzip
 from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
-from src.utils.colors import PastelColors
 from src.utils.keypoints import kps_to_bbx, multicam_3d_to_2d
 
 # from src.utils.render import MeshRenderer
@@ -19,13 +15,15 @@ from src.utils.smplx_lite import SmplxLiteV437Coco17
 # 105 <= len <= 345
 class CHI3Dataset(Dataset):
     def __init__(
-        self, root: str, split: Literal["train", "val", "test"], max_len: int = 100
+        self, root: str, split: Literal["train"] = "train", max_len: int = 100
     ):
         self.root = Path(root)
         self.split = split
 
-        if self.split == "test":
-            raise ValueError("Test split does not contain any GT data, only videos")
+        if self.split != "train":
+            raise ValueError(
+                "CHI3Dataset is strictly meant for training. Use split='train'."
+            )
 
         self.data_dir = self.root / "preprocessed_gt"
         self.video_dir = self.root / "train"
@@ -33,12 +31,6 @@ class CHI3Dataset(Dataset):
 
         # Get all sequences from data directory
         self.sequences = [s.stem for s in self.data_dir.glob("*.pt")]
-
-        # 373 sequences, ~80% train, ~20% val
-        if self.split == "train":
-            self.sequences = self.sequences[:-74]
-        elif self.split == "val":
-            self.sequences = self.sequences[-74:]
 
         self.cameras = ["50591643", "58860488", "60457274", "65906101"]
 

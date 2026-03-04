@@ -17,7 +17,7 @@ from torch_geometric.loader import DataLoader
 # Prevent DataLoader multiprocessing from running out of file descriptors (ancdata error)
 torch.multiprocessing.set_sharing_strategy("file_system")
 
-from src.datasets import CHI3Dataset, Harmony4DDataset, InterleavedLoader
+from src.datasets import CHI3Dataset, Harmony4DDataset, H36MDataset, InterleavedLoader
 from src.smplx_loss import SMPLXLoss
 from src.metrics import SMPLMetric
 from src.models.mvhmr import MVHMR
@@ -110,23 +110,28 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
     )
 
     loaders = {}
+    dataset_cfg = cfg.datasets.train if split == "train" else cfg.datasets.val
 
-    if cfg.datasets.chi3d.enabled:
-        chi3d = CHI3Dataset(root=cfg.datasets.chi3d.root, split=split)
+    if "chi3d" in dataset_cfg and dataset_cfg.chi3d.enabled:
+        chi3d = CHI3Dataset(root=dataset_cfg.chi3d.root, split=split)
         loaders["chi3d"] = DataLoader(chi3d, **loader_kwargs)
         log.info(f"CHI3D {split}: {len(chi3d)} sequences")
 
-    if cfg.datasets.harmony4d.enabled:
-        if split in ["train"]:
-            sub_cam = cfg.datasets.harmony4d.get("subsample_cameras", 0)
-            h4d = Harmony4DDataset(
-                root=cfg.datasets.harmony4d.root, split=split, subsample_cameras=sub_cam
-            )
-            loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs)
-            log.info(f"Harmony4D {split}: {len(h4d)} sequences")
+    if "harmony4d" in dataset_cfg and dataset_cfg.harmony4d.enabled:
+        sub_cam = dataset_cfg.harmony4d.get("subsample_cameras", 0)
+        h4d = Harmony4DDataset(
+            root=dataset_cfg.harmony4d.root, split=split, subsample_cameras=sub_cam
+        )
+        loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs)
+        log.info(f"Harmony4D {split}: {len(h4d)} sequences")
+
+    if "h36m" in dataset_cfg and dataset_cfg.h36m.enabled:
+        h36m = H36MDataset(root=dataset_cfg.h36m.root, split=split)
+        loaders["h36m"] = DataLoader(h36m, **loader_kwargs)
+        log.info(f"H36M {split}: {len(h36m)} sequences")
 
     if not loaders:
-        raise ValueError("No datasets enabled in config")
+        raise ValueError(f"No datasets enabled in config for split {split}")
 
     return InterleavedLoader(loaders)
 

@@ -12,8 +12,7 @@ from pytorch3d.transforms import rotation_6d_to_matrix, matrix_to_axis_angle
 from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 
-import src.utils.stats_compose as stats_compose
-from src.datasets import CHI3Dataset
+from src.datasets import Harmony4DDataset, H36MDataset, InterleavedLoader
 from src.models.mvhmr import MVHMR
 from src.utils.bbx import compute_cliff_bbx
 from src.utils.keypoints import normalize_kp2d
@@ -36,26 +35,44 @@ def build_model(cfg: DictConfig, device: torch.device) -> MVHMR:
     return model
 
 
-def build_dataloader(cfg: DictConfig) -> DataLoader:
+def build_dataloader(cfg: DictConfig) -> InterleavedLoader:
     """Create data loader for evaluation.
 
     Args:
         cfg: Configuration object
 
     Returns:
-        DataLoader
+        InterleavedLoader
     """
-    dataset = CHI3Dataset(
-        root=cfg.eval.dataset_root, split=cfg.eval.split, max_len=cfg.eval.max_len
-    )
-
-    return DataLoader(
-        dataset,
+    loader_kwargs = dict(
         batch_size=cfg.eval.batch_size,
         num_workers=cfg.eval.num_workers,
         shuffle=False,
         pin_memory=True,
     )
+
+    loaders = {}
+    dataset_cfg = cfg.datasets.test
+
+    if "harmony4d" in dataset_cfg and dataset_cfg.harmony4d.enabled:
+        sub_cam = dataset_cfg.harmony4d.get("subsample_cameras", 0)
+        h4d = Harmony4DDataset(
+            root=dataset_cfg.harmony4d.root,
+            split=cfg.eval.split,
+            subsample_cameras=sub_cam,
+        )
+        loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs)
+        log.info(f"Harmony4D eval: {len(h4d)} sequences")
+
+    if "h36m" in dataset_cfg and dataset_cfg.h36m.enabled:
+        h36m = H36MDataset(root=dataset_cfg.h36m.root, split=cfg.eval.split)
+        loaders["h36m"] = DataLoader(h36m, **loader_kwargs)
+        log.info(f"H36M eval: {len(h36m)} sequences")
+
+    if not loaders:
+        raise ValueError("No datasets enabled in eval config")
+
+    return InterleavedLoader(loaders)
 
 
 def load_checkpoint(model, checkpoint_path: str, accelerator: Accelerator):
@@ -77,7 +94,7 @@ def load_checkpoint(model, checkpoint_path: str, accelerator: Accelerator):
 @torch.no_grad()
 def evaluate_and_save(
     model: MVHMR,
-    dataloader: DataLoader,
+    dataloader: InterleavedLoader,
     output_dir: Path,
     device: torch.device,
     accelerator: Accelerator,
@@ -187,7 +204,7 @@ def evaluate_and_save(
 
             if accelerator.is_local_main_process:
                 pbar.set_postfix({"last_saved": seq_name})
-    
+
     pr.disable()
     s = pstats.Stats(pr)
     s.strip_dirs().sort_stats("cumulative").print_stats(20)
@@ -210,7 +227,6 @@ def main(cfg: DictConfig) -> None:
 
     log.info(f"Checkpoint: {cfg.eval.checkpoint}")
     log.info(f"Output directory: {cfg.eval.output_dir}")
-    log.info(f"Dataset root: {cfg.eval.dataset_root}")
     log.info(f"Split: {cfg.eval.split}")
 
     # Initialize accelerator
