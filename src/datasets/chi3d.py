@@ -15,7 +15,11 @@ from src.utils.smplx_lite import SmplxLiteV437Coco17
 # 105 <= len <= 345
 class CHI3Dataset(Dataset):
     def __init__(
-        self, root: str, split: Literal["train"] = "train", max_len: int = 100
+        self,
+        root: str,
+        split: Literal["train"] = "train",
+        chunk_size: int = 100,
+        stride: int = 50,
     ):
         self.root = Path(root)
         self.split = split
@@ -29,19 +33,39 @@ class CHI3Dataset(Dataset):
         self.video_dir = self.root / "train"
         self.imgfeat_dir = self.root / "imgfeat"
 
-        # Get all sequences from data directory
-        self.sequences = [s.stem for s in self.data_dir.glob("*.pt")]
-
         self.cameras = ["50591643", "58860488", "60457274", "65906101"]
-
-        self.max_len = max_len
+        self.chunk_size = chunk_size
+        self.stride = stride
         self.bm = SmplxLiteV437Coco17()
 
+        # Build chunk index: list of (seq_name, frame_start)
+        import json
+
+        cache_path = self.root / "seq_lengths.json"
+
+        if not cache_path.exists():
+            raise FileNotFoundError(
+                f"Missing seq_lengths cache at {cache_path}. Run cache script first."
+            )
+
+        with open(cache_path, "r") as f:
+            seq_lengths = json.load(f)
+
+        sequences = sorted(s.stem for s in self.data_dir.glob("*.pt"))
+        self.chunks = []
+        for seq in sequences:
+            if seq not in seq_lengths:
+                continue
+            L = seq_lengths[seq]
+            for start in range(0, max(1, L - chunk_size + 1), stride):
+                self.chunks.append((seq, start))
+
     def __len__(self):
-        return len(self.sequences)
+        return len(self.chunks)
 
     def __getitem__(self, idx):
-        sequence_name = self.sequences[idx]
+        sequence_name, start = self.chunks[idx]
+        end = start + self.chunk_size
         data = torch.load(
             self.data_dir / f"{sequence_name}.pt",
             map_location="cpu",
@@ -56,10 +80,10 @@ class CHI3Dataset(Dataset):
 
         P, L, C = imgfeat.shape[:3]
 
-        # Limit sequence length
-        length = L if L <= self.max_len else self.max_len
-
-        imgfeat = imgfeat[:, :length]
+        # Slice the chunk window
+        actual_end = min(end, L)
+        length = actual_end - start
+        imgfeat = imgfeat[:, start:actual_end]
 
         intrinsics = data["intrinsics"]
         extrinsics = data["extrinsics"]
@@ -67,12 +91,11 @@ class CHI3Dataset(Dataset):
         # Load MHR Parameters
         mhr_params = data["mhr_params"]
         for k, v in mhr_params.items():
-            mhr_params[k] = v[:, :length]
+            mhr_params[k] = v[:, start:actual_end]
 
         # Load SMPLX Parameters
-
-        smpl_params_w = {k: v[:, :length] for k, v in data["smplx_w"].items()}
-        smpl_params_c = {k: v[:, :length] for k, v in data["smplx_c"].items()}
+        smpl_params_w = {k: v[:, start:actual_end] for k, v in data["smplx_w"].items()}
+        smpl_params_c = {k: v[:, start:actual_end] for k, v in data["smplx_c"].items()}
 
         # Repeat body_pose and betas for each camera -> (P, L, C, D)
         smpl_params_c["body_pose"] = (
@@ -104,7 +127,35 @@ class CHI3Dataset(Dataset):
 
         mask = torch.ones((P, length, C), dtype=torch.bool)
 
-        # Expand dimensions to match (P, L, C, ...)
+        # Pad last chunk to chunk_size if sequence ended early
+        T = self.chunk_size
+        if length < T:
+            pad_l = T - length
+
+            def pad(t, dim=1):
+                last = t.select(dim, -1).unsqueeze(dim)
+                repeat_shape = [1] * t.ndim
+                repeat_shape[dim] = pad_l
+                return torch.cat([t, last.repeat(repeat_shape)], dim=dim)
+
+            imgfeat = pad(imgfeat)
+            joints_3d_c = pad(joints_3d_c)
+            joints_2d = pad(joints_2d)
+            bbx_xys = pad(bbx_xys)
+            bbx_xyxy = pad(bbx_xyxy)
+            for k in smpl_params_w:
+                smpl_params_w[k] = pad(smpl_params_w[k])
+            for k in smpl_params_c:
+                smpl_params_c[k] = pad(smpl_params_c[k])
+            for k in mhr_params:
+                mhr_params[k] = pad(mhr_params[k])
+            verts_3d_c = pad(verts_3d_c)
+            mask = torch.cat(
+                [mask, torch.zeros((P, pad_l, C), dtype=torch.bool)], dim=1
+            )
+            length = T
+
+        # Expand static camera tensors to (P, L, C, ...)
         intrinsics = intrinsics.reshape(1, 1, C, 3, 3).expand(P, length, -1, -1, -1)
         extrinsics = extrinsics.reshape(1, 1, C, 3, 4).expand(P, length, -1, -1, -1)
 

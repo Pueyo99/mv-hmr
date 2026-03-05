@@ -9,14 +9,13 @@ from src.utils.keypoints import kps_to_bbx, multicam_3d_to_2d
 from src.utils.smplx_lite import SmplxLiteV437Coco17
 
 
-# CALCULA Path = /mnt/gpid08/users/jorge.pueyo/harmony4d/
-# ? <= len <= ?
 class Harmony4DDataset(Dataset):
     def __init__(
         self,
         root: str,
         split: Literal["train", "val"],
-        max_len: int = 100,
+        chunk_size: int = 100,
+        stride: int = 50,
         subsample_cameras: int = 0,
     ):
         self.root = Path(root)
@@ -33,23 +32,45 @@ class Harmony4DDataset(Dataset):
             "13_mma2/026_mma2",
             "01_hugging/001_hugging",
         }
-        self.sequences = [
+        sequences = [
             f"{s.parent.name}/{s.stem}"
             for s in self.data_dir.rglob("*.pt")
             if f"{s.parent.name}/{s.stem}" not in EXCLUDE
         ]
 
-        self.max_len = max_len
+        self.chunk_size = chunk_size
+        self.stride = stride
         self.subsample_cameras = subsample_cameras
         self.bm = SmplxLiteV437Coco17()
-
         self.N_CAMERAS = 20
 
+        # Build chunk index: list of (seq_name, frame_start)
+        import json
+
+        cache_path = self.root / f"seq_lengths_{self.split}.json"
+
+        if not cache_path.exists():
+            raise FileNotFoundError(
+                f"Missing seq_lengths cache at {cache_path}. Run cache script first."
+            )
+
+        with open(cache_path, "r") as f:
+            seq_lengths = json.load(f)
+
+        self.chunks = []
+        for seq in sorted(sequences):
+            if seq not in seq_lengths:
+                continue
+            L = seq_lengths[seq]
+            for start in range(0, max(1, L - chunk_size + 1), stride):
+                self.chunks.append((seq, start))
+
     def __len__(self):
-        return len(self.sequences)
+        return len(self.chunks)
 
     def __getitem__(self, idx):
-        sequence_name = self.sequences[idx]
+        sequence_name, start = self.chunks[idx]
+        end = start + self.chunk_size
         data = torch.load(
             self.data_dir / f"{sequence_name}.pt",
             map_location="cpu",
@@ -82,23 +103,26 @@ class Harmony4DDataset(Dataset):
 
         # --- SMPLX world params ---
         smplx_raw = data["smplx_params"]
-        P, L = smplx_raw["betas"].shape[:2]
+        P, L_full = smplx_raw["betas"].shape[:2]
 
-        # Limit sequence length
-        length = L if L <= self.max_len else self.max_len
+        # Clamp chunk window to actual sequence length
+        actual_end = min(end, L_full)
+        length = actual_end - start
 
-        imgfeat = imgfeat[:, :length]
+        imgfeat = imgfeat[:, start:actual_end]
 
         # Flatten body_pose from (P, L, 21, 3) -> (P, L, 63) to match SmplxLite
         smpl_params_w = {
-            "body_pose": smplx_raw["body_pose"][:, :length].reshape(P, length, -1),
-            "global_orient": smplx_raw["global_orient"][:, :length, 0],
+            "body_pose": smplx_raw["body_pose"][:, start:actual_end].reshape(
+                P, length, -1
+            ),
+            "global_orient": smplx_raw["global_orient"][:, start:actual_end, 0],
         }
 
         # Load all other available SMPL-X parameters
         for k, v in smplx_raw.items():
             if k not in ["body_pose", "global_orient"]:
-                smpl_params_w[k] = v[:, :length]
+                smpl_params_w[k] = v[:, start:actual_end]
 
         # --- MHR params ---
         # Harmony4D stores mhr_params as a list of dicts (one per person).
@@ -106,7 +130,9 @@ class Harmony4DDataset(Dataset):
         mhr_raw = data["mhr_params"]
         mhr_params = {}
         for k in mhr_raw[0].keys():
-            mhr_params[k] = torch.stack([mhr_raw[p][k] for p in range(P)])[:, :length]
+            mhr_params[k] = torch.stack([mhr_raw[p][k] for p in range(P)])[
+                :, start:actual_end
+            ]
 
         # --- Compute joints_3d in camera frame ---
         # Get world-frame 3D joints via SMPLX forward pass
@@ -143,21 +169,16 @@ class Harmony4DDataset(Dataset):
 
         mask = torch.ones((P, length, C), dtype=torch.bool)
 
-        # --- Pad short sequences to max_len for uniform batching ---
-        T = self.max_len
+        # Pad last chunk to chunk_size if sequence ended early
+        T = self.chunk_size
         if length < T:
             pad_l = T - length
 
             def pad(t, dim=1):
-                last = t.select(dim, -1)  # If dim=1, equivalent to t[:, -1, ...]
-                last_expanded = last.unsqueeze(dim)
-
-                # Repeat it `pad_l` times
+                last = t.select(dim, -1).unsqueeze(dim)
                 repeat_shape = [1] * t.ndim
                 repeat_shape[dim] = pad_l
-                padding = last_expanded.repeat(repeat_shape)
-
-                return torch.cat([t, padding], dim=dim)
+                return torch.cat([t, last.repeat(repeat_shape)], dim=dim)
 
             imgfeat = pad(imgfeat)
             joints_3d_c = pad(joints_3d_c)

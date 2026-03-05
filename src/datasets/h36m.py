@@ -15,7 +15,8 @@ class H36MDataset(Dataset):
         self,
         root: str,
         split: Literal["train", "val", "test"],
-        max_len: int = 100,
+        chunk_size: int = 100,
+        stride: int = 50,
     ):
         self.root = Path(root)
         self.split = split
@@ -28,28 +29,45 @@ class H36MDataset(Dataset):
         else:  # Both val and test will use S9, S11 for now
             self.subjects = ["S9", "S11"]
 
-        self.sequences = []
-        for subject in self.subjects:
-            subject_dir = self.data_dir / subject
-            if subject_dir.exists():
-                for seq_file in subject_dir.glob("*.npz"):
-                    self.sequences.append(f"{subject}/{seq_file.stem}")
-
-        # Ensure consistent ordering
-        self.sequences = sorted(self.sequences)
-
-        self.max_len = max_len
+        self.chunk_size = chunk_size
+        self.stride = stride
         self.bm = SmplxLiteV437Coco17()
-
         self.N_CAMERAS = 4
         self.P = 1  # Human3.6M currently features only 1 person per sequence
         self.resolution = 1000
 
+        # Build chunk index: list of (seq_name, frame_start)
+        import json
+
+        cache_path = self.root / "seq_lengths.json"
+
+        if not cache_path.exists():
+            raise FileNotFoundError(
+                f"Missing seq_lengths cache at {cache_path}. Run cache script first."
+            )
+
+        with open(cache_path, "r") as f:
+            seq_lengths = json.load(f)
+
+        self.chunks = []
+        for subject in self.subjects:
+            subject_dir = self.imgfeat_dir / subject
+            if not subject_dir.exists():
+                continue
+            for feat_file in sorted(subject_dir.glob("*.pt")):
+                seq = f"{subject}/{feat_file.stem}"
+                if seq not in seq_lengths:
+                    continue
+                L = seq_lengths[seq]
+                for start in range(0, max(1, L - chunk_size + 1), stride):
+                    self.chunks.append((seq, start))
+
     def __len__(self):
-        return len(self.sequences)
+        return len(self.chunks)
 
     def __getitem__(self, idx):
-        sequence_name = self.sequences[idx]
+        sequence_name, start = self.chunks[idx]
+        end = start + self.chunk_size
         subject, seq = sequence_name.split("/")
 
         # Load npz annotations
@@ -60,16 +78,17 @@ class H36MDataset(Dataset):
             self.imgfeat_dir / f"{sequence_name}.pt",
             map_location="cpu",
             weights_only=False,
-        ).detach()  # Shape (P, L, C, 1024)
+        ).detach()  # Shape (P, L_full, C, 1024)
 
-        P, L, C = imgfeat.shape[:3]
+        P, L_full, C = imgfeat.shape[:3]
         if C != self.N_CAMERAS:
             raise ValueError(
                 f"Expected {self.N_CAMERAS} cameras, got {C} for sequence {sequence_name}"
             )
 
-        length = min(L, self.max_len)
-        imgfeat = imgfeat[:, :length]
+        actual_end = min(end, L_full)
+        length = actual_end - start
+        imgfeat = imgfeat[:, start:actual_end]
 
         # Process Camera Parameters
         # cam_f: (4, 2), cam_c: (4, 2)
@@ -94,17 +113,17 @@ class H36MDataset(Dataset):
         # Process SMPL parameters in world coordinates
         # root_pose: (L, 3), body_pose: (L, 63), shape: (L, 10), trans: (L, 3) in mm -> meters
         smpl_params_w = {
-            "global_orient": torch.from_numpy(data["root_pose"][:length])
+            "global_orient": torch.from_numpy(data["root_pose"][start:actual_end])
             .float()
             .unsqueeze(0),  # (1, L, 3)
-            "body_pose": torch.from_numpy(data["body_pose"][:length])
+            "body_pose": torch.from_numpy(data["body_pose"][start:actual_end])
             .float()
             .unsqueeze(0),  # (1, L, 63)
-            "betas": torch.from_numpy(data["shape"][:length])
+            "betas": torch.from_numpy(data["shape"][start:actual_end])
             .float()
             .unsqueeze(0),  # (1, L, 10)
             "transl": (
-                torch.from_numpy(data["trans"][:length]).float() / 1000.0
+                torch.from_numpy(data["trans"][start:actual_end]).float() / 1000.0
             ).unsqueeze(0),  # (1, L, 3)
         }
 
@@ -136,21 +155,16 @@ class H36MDataset(Dataset):
 
         mask = torch.ones((P, length, C), dtype=torch.bool)
 
-        # Pad short sequences to max_len
-        T = self.max_len
+        # Pad last chunk to chunk_size if sequence ended early
+        T = self.chunk_size
         if length < T:
             pad_l = T - length
 
             def pad(t, dim=1):
-                last = t.select(dim, -1)  # If dim=1, equivalent to t[:, -1, ...]
-                last_expanded = last.unsqueeze(dim)
-
-                # Repeat it `pad_l` times
+                last = t.select(dim, -1).unsqueeze(dim)
                 repeat_shape = [1] * t.ndim
                 repeat_shape[dim] = pad_l
-                padding = last_expanded.repeat(repeat_shape)
-
-                return torch.cat([t, padding], dim=dim)
+                return torch.cat([t, last.repeat(repeat_shape)], dim=dim)
 
             imgfeat = pad(imgfeat)
             joints_3d_c = pad(joints_3d_c)

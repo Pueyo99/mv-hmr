@@ -4,6 +4,8 @@ defaults:
   #- override hydra/job_logging: colorlog
 
 datasets:
+  chunk_size: 100   # number of frames per training window
+  stride: 50        # step between chunk starts (allows 50% overlap)
   train:
     chi3d:
       root: /mnt/gpid08/users/jorge.pueyo/chi3d/

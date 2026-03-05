@@ -53,21 +53,30 @@ def build_dataloader(cfg: DictConfig) -> InterleavedLoader:
 
     loaders = {}
     dataset_cfg = cfg.datasets.test
+    chunk_size = cfg.datasets.chunk_size
+    stride = cfg.datasets.stride
 
     if "harmony4d" in dataset_cfg and dataset_cfg.harmony4d.enabled:
         sub_cam = dataset_cfg.harmony4d.get("subsample_cameras", 0)
         h4d = Harmony4DDataset(
             root=dataset_cfg.harmony4d.root,
             split=cfg.eval.split,
+            chunk_size=chunk_size,
+            stride=stride,
             subsample_cameras=sub_cam,
         )
         loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs)
-        log.info(f"Harmony4D eval: {len(h4d)} sequences")
+        log.info(f"Harmony4D eval: {len(h4d)} chunks")
 
     if "h36m" in dataset_cfg and dataset_cfg.h36m.enabled:
-        h36m = H36MDataset(root=dataset_cfg.h36m.root, split=cfg.eval.split)
+        h36m = H36MDataset(
+            root=dataset_cfg.h36m.root,
+            split=cfg.eval.split,
+            chunk_size=chunk_size,
+            stride=stride,
+        )
         loaders["h36m"] = DataLoader(h36m, **loader_kwargs)
-        log.info(f"H36M eval: {len(h36m)} sequences")
+        log.info(f"H36M eval: {len(h36m)} chunks")
 
     if not loaders:
         raise ValueError("No datasets enabled in eval config")
