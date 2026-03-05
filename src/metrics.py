@@ -83,7 +83,7 @@ class SMPLMetric(Metric):
         target_j3d = world_to_camera(target_j3d.unsqueeze(2), Rt)
 
         P, L, C = pred_j3d.shape[:3]
-        self.total_samples += P * L * C
+        self.total_samples += mask.sum()
         self.total_sequences += ptr.shape[0] - 1
 
         # Compute the Multi-Person metrics
@@ -91,7 +91,9 @@ class SMPLMetric(Metric):
         self.mp_pa_mpjpe += (
             self._compute_mp_pa_error(pred_j3d, target_j3d, mask, ptr) * m2mm
         )
-        self.inter_dist += self._compute_inter_dist(pred_j3d, target_j3d, ptr) * m2mm
+        self.inter_dist += (
+            self._compute_inter_dist(pred_j3d, target_j3d, mask, ptr) * m2mm
+        )
 
         # Compute the single person metrics
 
@@ -99,7 +101,9 @@ class SMPLMetric(Metric):
             pred_j3d, target_j3d, pred_verts, target_verts
         )
 
-        self.accel += self._compute_accel_error(pred_j3d, target_j3d).sum()
+        accel_err, accel_valid = self._compute_accel_error(pred_j3d, target_j3d, mask)
+        self.accel += accel_err.sum()
+        self.accel_samples += accel_valid
 
         pred_j3d = pred_j3d[mask].clone()
         target_j3d = target_j3d[mask].clone()
@@ -124,7 +128,7 @@ class SMPLMetric(Metric):
             "pve": self.pve / self.total_samples,
             "inter_dist": self.inter_dist / self.total_sequences,
             "mp_pa_mpjpe": self.mp_pa_mpjpe / self.total_sequences,
-            "accel": self.accel / self.total_samples,
+            "accel": self.accel / self.accel_samples.clamp(min=1),
         }
 
     def _compute_jpe(self, preds: torch.Tensor, target: torch.Tensor):
@@ -226,41 +230,60 @@ class SMPLMetric(Metric):
         self,
         pred_j3d: torch.Tensor,
         target_j3d: torch.Tensor,
+        mask: torch.Tensor,
         fps: int = 30,
     ):
         """
         Use [i-1, i, i+1] to compute acc at frame_i. The acceleration error:
             1/(n-2) \sum_{i=1}^{n-1} X_{i-1} - 2X_i + X_{i+1}
-        Note that for each frame that is not visible, three entries(-1, 0, +1) in the
-        acceleration error will be zero'd out.
+        A frame's acceleration is valid only when frames [i-1, i, i+1] are all valid.
+
         Args:
-            joints_gt : (F, J, 3)
-            joints_pred : (F, J, 3)
-            valid_mask : (F)
+            pred_j3d: (P, L, C, J, 3) predicted joints in camera coordinates.
+            target_j3d: (P, L, C, J, 3) target joints in camera coordinates.
+            mask: (P, L, C) boolean mask for valid camera-frame pairs.
+            fps: Frames per second for scaling.
+
         Returns:
-            error_accel (F-2) when valid_mask is None, else (F'), F' <= F-2
+            normed: Masked acceleration error tensor.
+            n_valid: Number of valid acceleration entries (scalar tensor).
         """
-        # (F, J, 3) -> (F-2) per-joint
+        # Derive temporal mask (P, L) — a frame is valid if any camera is valid
+        temporal_mask = mask.any(dim=-1)  # (P, L)
+
+        # (P, L, C, J, 3) -> (P, L-2, C, J)
         accel_gt = target_j3d[:, :-2] - 2 * target_j3d[:, 1:-1] + target_j3d[:, 2:]
         accel_pred = pred_j3d[:, :-2] - 2 * pred_j3d[:, 1:-1] + pred_j3d[:, 2:]
-        normed = torch.linalg.norm(accel_pred - accel_gt, dim=-1).mean(dim=-1)
+        normed = torch.linalg.norm(accel_pred - accel_gt, dim=-1).mean(
+            dim=-1
+        )  # (P, L-2, C)
 
         if fps is not None:
             normed = normed * fps**2
 
-        # invis = ~torch.ones_like(normed, dtype=torch.bool)
-        # invis1 = torch.roll(invis, -1)
-        # invis2 = torch.roll(invis, -2)
-        # new_invis = torch.logical_or(invis, torch.logical_or(invis1, invis2))[:-2]
-        # new_vis = torch.logical_not(new_invis)
-        # if new_vis.sum() == 0:
-        #     print("Warning!!! no valid acceleration error to compute.")
+        # Build 3-frame validity window: frame i is valid if i-1, i, i+1 are all valid
+        valid_accel = (
+            temporal_mask[:, :-2] & temporal_mask[:, 1:-1] & temporal_mask[:, 2:]
+        )  # (P, L-2)
+        # Expand to camera dim
+        valid_accel = valid_accel.unsqueeze(-1).expand_as(normed)  # (P, L-2, C)
 
-        return normed
+        # Zero out invalid entries
+        normed = normed * valid_accel
+        n_valid = valid_accel.sum()
+
+        return normed, n_valid
 
     def _compute_inter_dist(
-        self, pred_j3d: torch.Tensor, target_j3d: torch.Tensor, ptr: torch.Tensor
+        self,
+        pred_j3d: torch.Tensor,
+        target_j3d: torch.Tensor,
+        mask: torch.Tensor,
+        ptr: torch.Tensor,
     ):
+        # Derive temporal mask (P, L) — a frame is valid if any camera is valid
+        temporal_mask = mask.any(dim=-1)  # (P, L)
+
         mean_dist = 0.0
         n_seq = ptr.shape[0] - 1
 
@@ -271,6 +294,7 @@ class SMPLMetric(Metric):
             # Select only people from the current sequence
             pred_joints = pred_j3d[start:end]
             gt_joints = target_j3d[start:end]
+            seq_mask = temporal_mask[start:end]  # (P_seq, L)
 
             gt_root = gt_joints[..., [0], :]
             pred_root = pred_joints[..., [0], :]
@@ -287,7 +311,15 @@ class SMPLMetric(Metric):
             ) - pred_root_position.unsqueeze(2)
             pred_root_distance = torch.linalg.vector_norm(pred_root_distance, dim=-1)
 
-            mean_dist += (gt_root_distance - pred_root_distance).abs().mean()
+            # Mask: a frame is valid for inter-distance if all people are valid
+            # seq_mask: (P_seq, L) -> frame_valid: (L,) where all people must be valid
+            frame_valid = seq_mask.all(dim=0)  # (L,)
+            dist_diff = (
+                gt_root_distance - pred_root_distance
+            ).abs()  # (L, C, P_seq, P_seq)
+
+            if frame_valid.any():
+                mean_dist += dist_diff[frame_valid].mean()
 
         return mean_dist
 
@@ -302,11 +334,13 @@ class SMPLMetric(Metric):
         Compute the Multi-Person Procrustes Alignment Mean Per Joint Projection Error (MP-PA-MPJPE).
 
         Args:
-            preds (torch.Tensor): Predicted joint positions of shape (P, 3, 3).
-            gt (torch.Tensor): Target joint positions of shape (P, L, 3).
+            pred (torch.Tensor): Predicted joint positions of shape (P, L, C, J, 3).
+            gt (torch.Tensor): Target joint positions of shape (P, L, C, J, 3).
+            mask (torch.Tensor): Boolean mask of shape (P, L, C).
+            ptr (torch.Tensor): Sequence boundary pointers.
 
         Returns:
-            tuple: MP-PA-MPJPE values.
+            Scalar MP-PA-MPJPE value (summed across sequences).
         """
 
         mp_pa_mpjpe = 0.0
@@ -319,18 +353,27 @@ class SMPLMetric(Metric):
             # Select only people from the current sequence
             pred_seq = pred[start:end]
             gt_seq = gt[start:end]
+            seq_mask = mask[start:end]  # (P_seq, L, C)
 
-            # Rearrange so the procustres applies over all the people's joints in the same frame
+            # Rearrange so the procrustes applies over all the people's joints in the same frame
             P, L, C, J, V = pred_seq.shape
             pred_seq = rearrange(
                 pred_seq, "p l c j v -> (l c) (p j) v", p=P, j=J, v=V, c=C
             )
             gt_seq = rearrange(gt_seq, "p l c j v -> (l c) (p j) v", p=P, j=J, v=V, c=C)
-            # TODO: Apply masking
 
-            # Compute MP-PA-MPJPE
-            pa_pred_joints = self._procrustes_align(pred_seq, gt_seq)
-            mp_pa_mpjpe += self._compute_jpe(pa_pred_joints, gt_seq).mean()
+            # Build valid frame-camera mask: a (l, c) entry is valid only if ALL people are valid
+            # seq_mask: (P_seq, L, C) -> frame_cam_valid: (L, C)
+            frame_cam_valid = seq_mask.all(dim=0)  # (L, C)
+            valid_flat = rearrange(frame_cam_valid, "l c -> (l c)")  # (L*C,)
+
+            if valid_flat.any():
+                pred_valid = pred_seq[valid_flat]
+                gt_valid = gt_seq[valid_flat]
+
+                # Compute MP-PA-MPJPE
+                pa_pred_joints = self._procrustes_align(pred_valid, gt_valid)
+                mp_pa_mpjpe += self._compute_jpe(pa_pred_joints, gt_valid).mean()
 
         return mp_pa_mpjpe
 
