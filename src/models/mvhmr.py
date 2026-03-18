@@ -33,12 +33,15 @@ class MVHMRConfig:
     drop_path_rate: float = 0.1
 
     # Decoder type selection
-    decoder_type: Literal["transformer", "mvv_scan"] = "mvv_scan"
+    decoder_type: Literal["transformer", "mvv_scan", "mvmp_mvv_scan"] = "mvv_scan"
 
     # SSM parameters (used by mvv_scan)
     mamba_d_state: int = 16
     mamba_d_conv: int = 4
     ssm_ratio: float = 2.0
+
+    # MVMP parameters (used by mvmp_mvv_scan)
+    mvmp_layers: int = 1
 
     # SMPL-X Head Parameters
     pose_dim: int = 55 * 6
@@ -47,11 +50,8 @@ class MVHMRConfig:
     expression_dim: int = 10
 
     # Camera Head Parameters
-    camera_dim: int = 3
     camera_hidden_dim: int = 256
-    camera_prediction_mode: Literal["world_direct", "weak_perspective"] = "world_direct"
-    temporal_consistency: bool = False
-    temporal_kernel_size: int = 5
+    camera_head_scale_factor: float = 1.0  # CLIFF scale factor for weak-perspective depth
 
 
 class Encoder(nn.Module):
@@ -111,12 +111,39 @@ class MainDecoder(nn.Module):
                 ssm_ratio=self.cfg.ssm_ratio,
                 d_conv=self.cfg.mamba_d_conv,
             )
+        elif self.cfg.decoder_type == "mvmp_mvv_scan":
+            from src.models.decoders.mvmp import MVMPDecoder
+            from src.models.decoders.mvv import MVVScanDecoder
+
+            self.mvmp = MVMPDecoder(
+                num_layers=self.cfg.mvmp_layers,
+                token_dim=self.cfg.embedding_dim,
+                num_heads=self.cfg.num_heads,
+                mlp_ratio=self.cfg.mlp_ratio,
+                dropout=self.cfg.dropout,
+                drop_path_rate=self.cfg.drop_path_rate,
+            )
+            self.decoder = MVVScanDecoder(
+                **_base_kwargs,
+                d_state=self.cfg.mamba_d_state,
+                ssm_ratio=self.cfg.ssm_ratio,
+                d_conv=self.cfg.mamba_d_conv,
+            )
         else:
             self.decoder = MVRoPEDecoder(
                 **_base_kwargs,
             )
 
     def forward(self, queries, context, E, K, img_size):
+        if self.cfg.decoder_type == "mvmp_mvv_scan":
+            # Fuse queries + context, then run MVMP (multi-person attention)
+            x = queries + context
+            x = self.mvmp(x, E, K, img_size)
+            # MVV internally does queries + context, so pass x and zeros
+            # to avoid doubling the signal
+            return self.decoder(
+                queries=x, context=torch.zeros_like(x), E=E, K=K, img_size=img_size
+            )
         return self.decoder(
             queries=queries, context=context, E=E, K=K, img_size=img_size
         )
@@ -137,14 +164,25 @@ class PredictionHeads(nn.Module):
             token_dim=self.cfg.embedding_dim,
             hidden_dim=self.cfg.camera_hidden_dim,
             dropout=self.cfg.dropout,
-            temporal_consistency=self.cfg.temporal_consistency,
-            temporal_kernel_size=self.cfg.temporal_kernel_size,
-            prediction_mode=self.cfg.camera_prediction_mode,
+            default_scale_factor=self.cfg.camera_head_scale_factor,
         )
 
-    def forward(self, out_tokens):
-        smplx_pred = self.smplx_head(out_tokens)
-        camera_pred = self.camera_head(out_tokens)
+    def forward(
+        self,
+        out_tokens: torch.Tensor,
+        bbx_xys: Optional[torch.Tensor] = None,
+        K: Optional[torch.Tensor] = None,
+        extrinsics: Optional[torch.Tensor] = None,
+        mask: Optional[torch.Tensor] = None,
+    ):
+        smplx_pred = self.smplx_head(out_tokens, extrinsics=extrinsics)
+        camera_pred = self.camera_head(
+            out_tokens,
+            bbx_xys=bbx_xys,
+            K=K,
+            extrinsics=extrinsics,
+            mask=mask,
+        )
         return {"smplx": smplx_pred, "camera": camera_pred}
 
 
@@ -173,8 +211,16 @@ class MVHMR(nn.Module):
         E: torch.Tensor = None,
         K: torch.Tensor = None,
         img_size: torch.Tensor = None,
+        bbx_xys: torch.Tensor = None,
+        mask: Optional[torch.Tensor] = None,
     ):
         query_token, context = self.encoder(keypoints, cliffcam, imgfeat)
         out_tokens = self.decoder(query_token, context, E, K, img_size)
-        output = self.prediction_heads(out_tokens)
+        output = self.prediction_heads(
+            out_tokens,
+            bbx_xys=bbx_xys,
+            K=K,
+            extrinsics=E,
+            mask=mask,
+        )
         return output
