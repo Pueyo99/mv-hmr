@@ -5,26 +5,26 @@ defaults:
 
 datasets:
   chunk_size: 100   # number of frames per training window
-  stride: 50        # step between chunk starts (allows 50% overlap)
+  stride: 100        # step between chunk starts
   train:
     chi3d:
-      root: /mnt/gpid08/users/jorge.pueyo/chi3d/
-      enabled: true
-    harmony4d:
-      root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
-      enabled: true
-      subsample_cameras: 4
-    h36m:
-      root: /mnt/gpid08/users/jorge.pueyo/h36m/
+      root: /home/g1jruiz/chi3d/
       enabled: false
+    harmony4d:
+      root: /home/g1jruiz/harmony4d/
+      enabled: true
+      subsample_cameras: 6
+    h36m:
+      root: /home/g1jruiz/h36m/
+      enabled: true
   val:
     harmony4d:
-      root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
-      enabled: true
-      subsample_cameras: 4
+      root: /home/g1jruiz/harmony4d/
+      enabled: false  
+      subsample_cameras: 6
     h36m:
-      root: /mnt/gpid08/users/jorge.pueyo/h36m/
-      enabled: false
+      root: /home/g1jruiz/h36m/
+      enabled: true
 
 wandb:
   enabled: true
@@ -33,21 +33,22 @@ wandb:
   log_weights: false
 
 experiment:
-  name: cross_attn_6layer_chi3d
+  name: default
   output_dir: outputs/${experiment.name}
 
 train:
-  batch_size: 8  # Validation run with single sample
+  batch_size: 32 
   num_epochs: 1000
   grad_acc_steps: 1
   optimizer: 
-    lr: 1e-3  
+    lr: 4e-4  
     betas: [0.95, 0.999]
     warmup_steps: 100
     eps: 1e-5
   grad_clip: 3.0
   num_workers: 8 
   checkpoint_freq: 1000
+  save_checkpoints: true
   seed: 42
   resume_from: null
 
@@ -69,18 +70,20 @@ model:
   mamba_d_state: 16
   mamba_d_conv: 4
   ssm_ratio: 2.0
+  camera_head_scale_factor: 1.0  # CLIFF scale factor for weak-perspective depth
 
 weights:
-  ra_joints_c: 500.
-  ra_verts_c: 500.
-  joints_2d: 0.
+  ra_joints_c: 10.
+  ra_verts_c: 10.
+  joints_2d: 100.     # 2D reprojection: primary translation supervision
   verts_2d: 0.
-  transl_c: 0.
-  transl_w: 2.
-  iprd: 0.
-  verts_w: 50.
-  joints_w: 0.
-  global_orient_w: 10.
-  global_orient_c: 10.
-  betas: 1.
-  pose: 1.
+  weak_cam: 1.0      # Supervise (s, tx, ty) camera parameters against GT-derived values
+  transl_c: 0.       # direct camera-space regression disabled (supervised via weak_cam)
+  transl_w: 0.       # direct world-space regression disabled (supervised via 2D reprojection)
+  iprd: 1.
+  verts_w: 100.
+  joints_w: 100.
+  global_orient_w: 0.
+  global_orient_c: 0.
+  betas: 10.
+  pose: 10.

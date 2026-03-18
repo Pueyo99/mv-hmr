@@ -33,3 +33,31 @@ def compute_transl_full_cam(pred_cam, bbx_xys, K_fullimg):
 
     cam_t = torch.stack([tx + cx, ty + cy, tz], dim=-1)
     return cam_t
+
+
+def transl_to_weak_cam(transl, bbx_xys, K_fullimg):
+    """Inverse of compute_transl_full_cam: convert 3D camera-space translation to weak-perspective camera parameters.
+
+    Args:
+        transl: (..., 3) translation in camera space (tx, ty, tz)
+        bbx_xys: (..., 3) bounding box (cx, cy, size) in pixel space
+        K_fullimg: (..., 3, 3) camera intrinsic matrix
+
+    Returns:
+        weak_cam: (..., 3) weak perspective parameters (s, tx, ty)
+    """
+    f = K_fullimg[..., 0, 0]
+    cx = K_fullimg[..., 0, 2]
+    cy = K_fullimg[..., 1, 2]
+
+    # Inverse formula: s = 2*f / (tz * bbox_size)
+    s = 2 * f / (transl[..., 2] * bbx_xys[..., 2] + 1e-8)
+
+    # tx_pred = tx - tz/f * (bbx_cx - image_cx)
+    tx = transl[..., 0] - transl[..., 2] / f * (bbx_xys[..., 0] - cx)
+
+    # ty_pred = ty - tz/f * (bbx_cy - image_cy)
+    ty = transl[..., 1] - transl[..., 2] / f * (bbx_xys[..., 1] - cy)
+
+    weak_cam = torch.stack([s, tx, ty], dim=-1)
+    return weak_cam

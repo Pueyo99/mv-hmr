@@ -3,30 +3,27 @@ defaults:
   - _self_
 
 experiment:
-  name: cross_attn_6layer_chi3d  # Updated to match training config
+  name: h4d+h36m_mvv  # Updated to match training config
 
 # Evaluation settings
 eval:
-  checkpoint: outputs/cross_attn_6layer_chi3d/cross_attn_6layer_chi3d/checkpoints/best  # Path to checkpoint directory (required, set via CLI or update here)
+  checkpoint: /home/usuaris/imatge/jorge.pueyo/second-publication/mv-hmr/outputs/${experiment.name}/${experiment.name}/checkpoints/best  # Path to checkpoint directory (required, set via CLI or update here)
   output_dir: predictions/${experiment.name}  # Directory to save predictions
   split: val 
-  max_len: 1000
-  batch_size: 1  # Batch size for evaluation
+  batch_size: 1 # Batch size for evaluation
   num_workers: 4  # Number of workers for data loading
 
 datasets:
-  chunk_size: 100   # frames per evaluation window
-  stride: 100       # no overlap for evaluation
+  chunk_size: 100   # number of frames per training window
+  stride: 100        # step between chunk starts
   test:
     harmony4d:
-      root: /home/usuaris/imatge/jorge.pueyo/harmony4d/
+      root: /home/g1jruiz/harmony4d/
       enabled: true
-      subsample_cameras: 4
+      subsample_cameras: 6
     h36m:
-      root: /mnt/gpid08/users/jorge.pueyo/h36m/
-      enabled: false
-  batch_size: 1  # Batch size for evaluation
-  num_workers: 4  # Number of workers for data loading
+      root: /home/g1jruiz/h36m/
+      enabled: true
 
 # Model configuration (must match training config for MVHMR)
 model:
@@ -36,3 +33,9 @@ model:
   mlp_ratio: 4.0
   dropout: 0.1
   imgfeat_dim: 1024
+  decoder_type: mvv_scan  # "transformer" or "mvv_scan"
+  # SSM parameters (used by mvv_scan)
+  mamba_d_state: 16
+  mamba_d_conv: 4
+  ssm_ratio: 2.0
+  camera_head_scale_factor: 1.0  # CLIFF scale factor for weak-perspective depth
