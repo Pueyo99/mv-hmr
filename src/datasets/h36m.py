@@ -17,6 +17,7 @@ class H36MDataset(Dataset):
         split: Literal["train", "val", "test"],
         chunk_size: int = 100,
         stride: int = 50,
+        chunking: bool = True,
     ):
         self.root = Path(root)
         self.split = split
@@ -31,6 +32,7 @@ class H36MDataset(Dataset):
 
         self.chunk_size = chunk_size
         self.stride = stride
+        self.chunking = chunking
         self.bm = SmplxLiteV437Coco17()
         self.N_CAMERAS = 4
         self.P = 1  # Human3.6M currently features only 1 person per sequence
@@ -49,25 +51,40 @@ class H36MDataset(Dataset):
         with open(cache_path, "r") as f:
             seq_lengths = json.load(f)
 
-        self.chunks = []
+        self.sequences = []
+        excluded_sequences = {
+            "S9/Greeting_sub2",
+            "S9/Phoning_sub2",
+            "S9/SittingDown_sub2",
+            "S9/Waiting_sub1",
+            "S9/Walking_sub2",
+        }
+        
         for subject in self.subjects:
             subject_dir = self.imgfeat_dir / subject
             if not subject_dir.exists():
                 continue
             for feat_file in sorted(subject_dir.glob("*.pt")):
                 seq = f"{subject}/{feat_file.stem}"
-                if seq not in seq_lengths:
+                if seq in excluded_sequences:
                     continue
-                L = seq_lengths[seq]
+                if seq in seq_lengths:
+                    self.sequences.append(seq)
+
+        self.chunks = []
+        for seq in self.sequences:
+            L = seq_lengths[seq]
+            if self.chunking:
                 for start in range(0, max(1, L - chunk_size + 1), stride):
                     self.chunks.append((seq, start))
+            else:
+                self.chunks.append((seq, 0))
 
     def __len__(self):
         return len(self.chunks)
 
     def __getitem__(self, idx):
         sequence_name, start = self.chunks[idx]
-        end = start + self.chunk_size
         subject, seq = sequence_name.split("/")
 
         # Load npz annotations
@@ -85,6 +102,11 @@ class H36MDataset(Dataset):
             raise ValueError(
                 f"Expected {self.N_CAMERAS} cameras, got {C} for sequence {sequence_name}"
             )
+
+        if self.chunking:
+            end = start + self.chunk_size
+        else:
+            end = L_full
 
         actual_end = min(end, L_full)
         length = actual_end - start
@@ -113,24 +135,27 @@ class H36MDataset(Dataset):
         # Process SMPL parameters in world coordinates
         # root_pose: (L, 3), body_pose: (L, 63), shape: (L, 10), trans: (L, 3) in mm -> meters
         smpl_params_w = {
-            "global_orient": torch.from_numpy(data["root_pose"][start:actual_end])
-            .float()
-            .unsqueeze(0),  # (1, L, 3)
-            "body_pose": torch.from_numpy(data["body_pose"][start:actual_end])
-            .float()
-            .unsqueeze(0),  # (1, L, 63)
-            "betas": torch.from_numpy(data["shape"][start:actual_end])
-            .float()
-            .unsqueeze(0),  # (1, L, 10)
-            "transl": (
-                torch.from_numpy(data["trans"][start:actual_end]).float() / 1000.0
-            ).unsqueeze(0),  # (1, L, 3)
+            "global_orient": torch.from_numpy(data["root_pose"][start:actual_end]).float().unsqueeze(0),  # (1, L, 3)
+            "body_pose": torch.from_numpy(data["body_pose"][start:actual_end]).float().unsqueeze(0),  # (1, L, 63)
+            "betas": torch.from_numpy(data["shape"][start:actual_end]).float().unsqueeze(0),  # (1, L, 10)
+            "transl": (torch.from_numpy(data["trans"][start:actual_end]).float() / 1000.0).unsqueeze(0),  # (1, L, 3)
         }
 
         mhr_params = {}  # Empty dict for H36M
 
         # Compute forward pass to get 3D joints in world coordinates
         verts_3d_w, joints_3d_w = self.bm(**smpl_params_w)  # (P, L, 17, 3)
+
+        smpl_params_w.update(
+            {
+                "expression": torch.zeros((1, length, 10), dtype=torch.float32),
+                "jaw_pose": torch.zeros((1, length, 1, 3), dtype=torch.float32),
+                "leye_pose": torch.zeros((1, length, 1, 3), dtype=torch.float32),
+                "reye_pose": torch.zeros((1, length, 1, 3), dtype=torch.float32),
+                "left_hand_pose": torch.zeros((1, length, 15, 3), dtype=torch.float32),
+                "right_hand_pose": torch.zeros((1, length, 15, 3), dtype=torch.float32),
+            }
+        )
 
         # Transform world joints to each camera frame: (P, L, C, 17, 3)
         R = extrinsics[:, :3, :3]  # (C, 3, 3)
@@ -156,7 +181,7 @@ class H36MDataset(Dataset):
         mask = torch.ones((P, length, C), dtype=torch.bool)
 
         # Pad last chunk to chunk_size if sequence ended early
-        T = self.chunk_size
+        T = self.chunk_size if self.chunking else length
         if length < T:
             pad_l = T - length
 
@@ -173,6 +198,8 @@ class H36MDataset(Dataset):
             bbx_xyxy = pad(bbx_xyxy)
             for k in smpl_params_w:
                 smpl_params_w[k] = pad(smpl_params_w[k])
+                
+            # mask gets 0 padding explicitly since it signifies missing frames
             mask = torch.cat(
                 [mask, torch.zeros((P, pad_l, C), dtype=torch.bool)], dim=1
             )
@@ -189,7 +216,7 @@ class H36MDataset(Dataset):
         )
 
         video_paths = [
-            Path(root_path) for root_path in data["video_paths"]
+            self.root / video_path for video_path in data["video_paths"]
         ]  # Absolute / relative pointers mapping
 
         node_data = Data(
@@ -222,5 +249,11 @@ class H36MDataset(Dataset):
     def get_sequence(self, sequence_name: str):
         if sequence_name not in self.sequences:
             raise ValueError(f"Sequence {sequence_name} not found in the dataset.")
-        idx = self.sequences.index(sequence_name)
-        return self[idx]
+
+        if not self.chunking:
+            idx = self.sequences.index(sequence_name)
+            return self[idx]
+        else:
+            raise ValueError(
+                "get_sequence requires initializing the dataset with chunking=False"
+            )

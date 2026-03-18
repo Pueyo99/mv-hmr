@@ -101,16 +101,15 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
     """
     batch_size = cfg.train.batch_size if split == "train" else cfg.val.batch_size
     loader_kwargs = dict(
-        batch_size=batch_size,
         num_workers=cfg.train.num_workers,
         shuffle=(split == "train"),
         pin_memory=False,
         persistent_workers=False,
-        prefetch_factor=2 if cfg.train.num_workers > 0 else None,
+        prefetch_factor=4 if cfg.train.num_workers > 0 else None,
     )
 
     loaders = {}
-    dataset_cfg = cfg.datasets.train if split == "train" else cfg.datasets.test
+    dataset_cfg = cfg.datasets.train if split == "train" else cfg.datasets.val
     chunk_size = cfg.datasets.chunk_size
     stride = cfg.datasets.stride
 
@@ -122,7 +121,7 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
                 chunk_size=chunk_size,
                 stride=stride,
             )
-            loaders["chi3d"] = DataLoader(chi3d, **loader_kwargs)
+            loaders["chi3d"] = DataLoader(chi3d, **loader_kwargs, batch_size=batch_size)
             log.info(f"CHI3D {split}: {len(chi3d)} chunks")
         else:
             log.warning("CHI3D is strictly for training. Skipping for validation.")
@@ -136,7 +135,7 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
             stride=stride,
             subsample_cameras=sub_cam,
         )
-        loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs)
+        loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs, batch_size=batch_size)
         log.info(f"Harmony4D {split}: {len(h4d)} chunks")
 
     if "h36m" in dataset_cfg and dataset_cfg.h36m.enabled:
@@ -146,7 +145,7 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
             chunk_size=chunk_size,
             stride=stride,
         )
-        loaders["h36m"] = DataLoader(h36m, **loader_kwargs)
+        loaders["h36m"] = DataLoader(h36m, **loader_kwargs, batch_size=batch_size * 2)
         log.info(f"H36M {split}: {len(h36m)} chunks")
 
     if not loaders:
@@ -316,9 +315,10 @@ def main(cfg: DictConfig) -> None:
                 val_metrics = trainer.validate_epoch(epoch)
                 log_metrics(val_metrics, epoch, "val", cfg, accelerator)
 
-                val_loss = torch.sum(
-                    torch.stack([metric for metric in val_metrics.values()])
-                )
+                # val_loss = torch.sum(
+                #     torch.stack([metric for metric in val_metrics.values()])
+                # )
+                val_loss = val_metrics["pve"] + val_metrics["mpjpe"] + val_metrics["pa_mpjpe"]
 
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss

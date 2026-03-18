@@ -64,6 +64,7 @@ def build_dataloader(cfg: DictConfig) -> InterleavedLoader:
             chunk_size=chunk_size,
             stride=stride,
             subsample_cameras=sub_cam,
+            chunking=False,
         )
         loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs)
         log.info(f"Harmony4D eval: {len(h4d)} chunks")
@@ -74,6 +75,7 @@ def build_dataloader(cfg: DictConfig) -> InterleavedLoader:
             split=cfg.eval.split,
             chunk_size=chunk_size,
             stride=stride,
+            chunking=False,
         )
         loaders["h36m"] = DataLoader(h36m, **loader_kwargs)
         log.info(f"H36M eval: {len(h36m)} chunks")
@@ -154,6 +156,7 @@ def evaluate_and_save(
             E=batch["extrinsics"],
             K=batch["intrinsics"],
             img_size=batch["img_size"],
+            bbx_xys=batch["bbx_xys"],
         )
 
         # Model now outputs {"smplx": {...}, "camera": {...}}
@@ -163,7 +166,7 @@ def evaluate_and_save(
 
         # Convert 6D rotation to axis-angle for compatibility with SMPL-X
         # global_orient: (P, L, 6) -> (P, L, 3)
-        global_orient_6d = smplx_output["global_orient"]  # (P, L, 6)
+        global_orient_6d = smplx_output["global_orient_w"]  # (P, L, 6)
         global_orient_rotmat = rotation_6d_to_matrix(global_orient_6d)  # (P, L, 3, 3)
         global_orient_aa = matrix_to_axis_angle(global_orient_rotmat)  # (P, L, 3)
 
@@ -209,6 +212,7 @@ def evaluate_and_save(
 
             # Save predictions
             output_path = output_dir / f"{seq_name}.pt"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
             torch.save(seq_predictions, output_path)
 
             if accelerator.is_local_main_process:
@@ -254,6 +258,9 @@ def main(cfg: DictConfig) -> None:
     # Prepare with accelerator
     log.info("Preparing with accelerator...")
     model, dataloader = accelerator.prepare(model, dataloader)
+
+    # Prepare DataLoader inside InterleavedLoader
+    dataloader.prepare(accelerator)
 
     # Load checkpoint
     load_checkpoint(model, cfg.eval.checkpoint, accelerator)

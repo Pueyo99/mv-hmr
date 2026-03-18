@@ -88,12 +88,23 @@ class Trainer:
                     E=batch["extrinsics"],
                     K=batch["intrinsics"],
                     img_size=batch["img_size"],
+                    bbx_xys=batch["bbx_xys"],
+                    mask=batch["mask"],
                 )
 
-                if False:
+                # Compute loss
+                loss, loss_dict = self._compute_loss(batch, model_output, epoch)
+
+                if True and (torch.isnan(loss).any() or torch.isinf(loss).any()):
+                    print("s:", model_output["camera"]["weak_cam"][..., 0].mean())
+                    print("tx:", model_output["camera"]["weak_cam"][..., 1].mean())
+                    print("ty:", model_output["camera"]["weak_cam"][..., 2].mean())
+                    print("Tx:", model_output["camera"]["transl_c"][..., 0].mean())
+                    print("Ty:", model_output["camera"]["transl_c"][..., 1].mean())
+                    print("Tz:", model_output["camera"]["transl_c"][..., 2].mean())
                     # ===== NaN DEBUGGING: Check model outputs =====
                     nan_in_model = False
-                    print(f"\n[Iteration {batch_idx}] Checking model outputs...")
+                    print(f"\\n[Iteration {batch_idx}] Checking model outputs...")
 
                     # Check SMPL-X predictions
                     for key, value in model_output["smplx"].items():
@@ -129,20 +140,16 @@ class Trainer:
 
                     if nan_in_model:
                         print(
-                            f"\n🚨 NaN detected in MODEL OUTPUT at iteration {batch_idx}"
+                            f"\\n🚨 NaN detected in MODEL OUTPUT at iteration {batch_idx}"
                         )
-                        print(
-                            f"   Sequence: {batch.sequence_name if hasattr(batch, 'sequence_name') else 'unknown'}"
-                        )
+                        print(f"   Sequence: {batch.get('sequence_name')}")
                         raise ValueError("NaN in model output")
 
                     print(f"  ✅ All model outputs are valid (no NaN)")
 
-                # Compute loss
-                loss, loss_dict = self._compute_loss(batch, model_output, epoch)
 
                 nan_in_loss = False
-                if False:
+                if True and (torch.isnan(loss).any() or torch.isinf(loss).any()):
                     # ===== NaN DEBUGGING: Check loss components =====
                     print(f"\n[Iteration {batch_idx}] Checking loss components...")
 
@@ -232,6 +239,8 @@ class Trainer:
                     E=batch["extrinsics"],
                     K=batch["intrinsics"],
                     img_size=batch["img_size"],
+                    bbx_xys=batch.get("bbx_xys"),
+                    mask=batch["mask"],
                 )
 
                 # Convert predictions from 6D rotation to axis-angle for metrics
@@ -312,12 +321,22 @@ class Trainer:
 
         # Compute loss (SMPLXHead output already in correct format for SMPLXLoss)
         outputs["smplx"]["transl"] = outputs["camera"]["transl_w"]
+
+        # Add per-camera translations if available (e.g., from weak_perspective mode)
+        if "transl_c" in outputs["camera"]:
+            outputs["smplx"]["transl_cam"] = outputs["camera"]["transl_c"]
+
+        # Add weak-perspective camera parameters if available
+        if "weak_cam" in outputs["camera"]:
+            outputs["smplx"]["weak_cam"] = outputs["camera"]["weak_cam"]
+
         loss, loss_dict = self.loss(
             preds=outputs["smplx"],
             targets=inputs["smpl_params_w"],
             Rt=inputs["extrinsics"],
             K=inputs["intrinsics"],
             mask=inputs.get("mask", None),
+            bbx_xys=inputs.get("bbx_xys", None),
         )
 
         return loss, loss_dict
@@ -339,6 +358,9 @@ class Trainer:
         smplx_preds = model_output["smplx"]
 
         for key, value in smplx_preds.items():
+            # Skip per-camera orient tensors (only used by loss, not metrics)
+            if key in ["global_orient_cam", "global_orient_w_per_cam"]:
+                continue
             if key in ["global_orient", "body_pose", "pose"]:
                 # Convert from 6D rotation to axis-angle
                 if value.shape[-1] == 6:  # 6D rotation

@@ -17,6 +17,7 @@ class Harmony4DDataset(Dataset):
         chunk_size: int = 100,
         stride: int = 50,
         subsample_cameras: int = 0,
+        chunking: bool = True,
     ):
         self.root = Path(root)
         self.split = split if split == "train" else "test"
@@ -26,11 +27,12 @@ class Harmony4DDataset(Dataset):
         self.imgfeat_dir = self.root / "imgfeat" / self.split
 
         # 03_grappling2/015_grappling2 and 13_mma2/026_mma2 missing smplx_params
-        # 01_hugging/001_hugging has 22 cameras instead of 20
+        # 01_hugging/001_hugging, 01_hugging/002_hugging has 22 cameras instead of 20
         EXCLUDE = {
             "03_grappling2/015_grappling2",
             "13_mma2/026_mma2",
             "01_hugging/001_hugging",
+            "01_hugging/002_hugging",
         }
         sequences = [
             f"{s.parent.name}/{s.stem}"
@@ -41,6 +43,7 @@ class Harmony4DDataset(Dataset):
         self.chunk_size = chunk_size
         self.stride = stride
         self.subsample_cameras = subsample_cameras
+        self.chunking = chunking
         self.bm = SmplxLiteV437Coco17()
         self.N_CAMERAS = 20
 
@@ -57,20 +60,30 @@ class Harmony4DDataset(Dataset):
         with open(cache_path, "r") as f:
             seq_lengths = json.load(f)
 
-        self.chunks = []
+        self.sequences = []
         for seq in sorted(sequences):
-            if seq not in seq_lengths:
-                continue
+            if seq in seq_lengths:
+                self.sequences.append(seq)
+
+        self.chunks = []
+        for seq in self.sequences:
             L = seq_lengths[seq]
-            for start in range(0, max(1, L - chunk_size + 1), stride):
-                self.chunks.append((seq, start))
+            if self.chunking:
+                for start in range(0, max(1, L - chunk_size + 1), stride):
+                    self.chunks.append((seq, start))
+            else:
+                self.chunks.append((seq, 0))
 
     def __len__(self):
         return len(self.chunks)
 
     def __getitem__(self, idx):
         sequence_name, start = self.chunks[idx]
-        end = start + self.chunk_size
+        if self.chunking:
+            end = start + self.chunk_size
+        else:
+            end = None
+
         data = torch.load(
             self.data_dir / f"{sequence_name}.pt",
             map_location="cpu",
@@ -104,6 +117,9 @@ class Harmony4DDataset(Dataset):
         # --- SMPLX world params ---
         smplx_raw = data["smplx_params"]
         P, L_full = smplx_raw["betas"].shape[:2]
+
+        if end is None:
+            end = L_full
 
         # Clamp chunk window to actual sequence length
         actual_end = min(end, L_full)
@@ -170,7 +186,11 @@ class Harmony4DDataset(Dataset):
         mask = torch.ones((P, length, C), dtype=torch.bool)
 
         # Pad last chunk to chunk_size if sequence ended early
-        T = self.chunk_size
+        if self.chunking:
+            T = self.chunk_size
+        else:
+            T = length
+
         if length < T:
             pad_l = T - length
 
@@ -204,9 +224,7 @@ class Harmony4DDataset(Dataset):
             .expand(P, length, C, -1)
         )
 
-        img_dirs = [
-            self.img_dir / sequence_name / "exo" / f"cam{i:02d}" for i in cam_numbers
-        ]
+        img_dirs = [self.img_dir / sequence_name / f"cam{i:02d}" for i in cam_numbers]
 
         data = Data(
             num_nodes=P,
@@ -238,5 +256,11 @@ class Harmony4DDataset(Dataset):
     def get_sequence(self, sequence_name: str):
         if sequence_name not in self.sequences:
             raise ValueError(f"Sequence {sequence_name} not found in the dataset.")
-        idx = self.sequences.index(sequence_name)
-        return self[idx]
+
+        if not self.chunking:
+            idx = self.sequences.index(sequence_name)
+            return self[idx]
+        else:
+            raise ValueError(
+                "get_sequence requires initializing the dataset with chunking=False"
+            )
