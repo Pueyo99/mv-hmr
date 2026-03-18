@@ -101,9 +101,15 @@ def _invert_K(Ks: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@autocast(enabled=False)
 def _compute_projective_matrices(
     E: torch.Tensor, K: torch.Tensor, img_size: torch.Tensor
 ) -> torch.Tensor:
+    # Cast to float32 for numerical stability
+    E = E.float()
+    K = K.float()
+    img_size = img_size.float()
+
     # Normalize intrinsics
     img_width, img_height = img_size.unbind(-1)
 
@@ -115,7 +121,7 @@ def _compute_projective_matrices(
     K_norm[..., 2, 2] = 1.0
 
     # P = K * [R|t] -> (..., 4, 4) * (..., 4, 4)
-    E_h = torch.zeros(E.shape[:-2] + (4, 4), device=E.device)
+    E_h = torch.zeros(E.shape[:-2] + (4, 4), device=E.device, dtype=E.dtype)
     E_h[..., :3, :4] = E
     E_h[..., 3, 3] = 1.0
 
