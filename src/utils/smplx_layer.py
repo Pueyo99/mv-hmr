@@ -54,10 +54,10 @@ def batch_rigid_transform_v2(rot_mats, joints, parents):
 
 
 class SMPLXLayer(nn.Module):
-    """Efficient full-featured SMPLX model computing only 437 key vertices.
+    """Efficient full-featured SMPLX model computing key vertices (or full vertices).
 
     Like SmplxLite, this performs custom LBS with per-vertex buffers subsetted
-    to 437 vertices at init time. Unlike SmplxLite, this supports all SMPLX
+    to 437 vertices at init time (if full_vertices=False). Unlike SmplxLite, this supports all SMPLX
     parameters: expression, hand poses, jaw, and eye poses.
 
     All inputs support arbitrary leading dimensions (*, param_dim) via einops.
@@ -69,7 +69,7 @@ class SMPLXLayer(nn.Module):
         num_expression: Number of expression parameters (default 10).
 
     Returns (from forward):
-        vertices: (*, 437, 3) — key body vertices
+        vertices: (*, 437 or 10475, 3) — key body vertices
     """
 
     def __init__(
@@ -78,6 +78,7 @@ class SMPLXLayer(nn.Module):
         gender: str = "neutral",
         num_betas: int = 10,
         num_expression: int = 10,
+        full_vertices: bool = False,
     ):
         super().__init__()
 
@@ -96,7 +97,11 @@ class SMPLXLayer(nn.Module):
         self.faces = data_struct.f  # (F, 3) — numpy, for rendering
 
         # --- Vertex subsetting ---
-        vert_ids = torch.load(PROJ_ROOT / "src/utils/files/smplx_verts437.pt")
+        if full_vertices:
+            v_num = data_struct.v_template.shape[0]
+            vert_ids = torch.arange(v_num)
+        else:
+            vert_ids = torch.load(PROJ_ROOT / "src/utils/files/smplx_verts437.pt")
         self.register_buffer("vert_ids", vert_ids, persistent=False)
 
         # --- Per-vertex buffers (subsetted to 437) ---
@@ -189,7 +194,7 @@ class SMPLXLayer(nn.Module):
         leye_pose: torch.Tensor = None,
         reye_pose: torch.Tensor = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run SMPLX forward pass on 437 key vertices.
+        """Run SMPLX forward pass.
 
         All inputs support arbitrary leading dimensions (*, param_dim).
 
@@ -206,7 +211,7 @@ class SMPLXLayer(nn.Module):
             reye_pose: (*, 3) — right eye pose in axis-angle (optional)
 
         Returns:
-            vertices: (*, 437, 3)
+            vertices: (*, 437 or 10475, 3)
             joints: (*, 55, 3) — SMPLX FK joints
         """
 
@@ -249,7 +254,7 @@ class SMPLXLayer(nn.Module):
             rot_mats, J, self.parents
         )  # (*, 55, 3), (*, 55, 4, 4)
 
-        # --- 3. Canonical v_posed (437 vertices) ---
+        # --- 3. Canonical v_posed ---
         # Pose blend shapes
         pose_feature = rot_mats[..., 1:, :, :] - rot_mats.new(
             [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
@@ -272,7 +277,7 @@ class SMPLXLayer(nn.Module):
 
         del pose_feature, rot_mats
 
-        # --- 4. Skinning (437 vertices) ---
+        # --- 4. Skinning ---
         T = einsum(self.lbs_weights, A, "v j, ... j c d -> ... v c d")
         verts = (
             einsum(T[..., :3, :3], v_posed, "... v c d, ... v d -> ... v c")
