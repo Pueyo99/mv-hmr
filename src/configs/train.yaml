@@ -6,6 +6,7 @@ defaults:
 datasets:
   chunk_size: 100   # number of frames per training window
   stride: 100        # step between chunk starts
+  use_detections: true
   train:
     chi3d:
       root: /home/g1jruiz/chi3d/
@@ -20,11 +21,11 @@ datasets:
   val:
     harmony4d:
       root: /home/g1jruiz/harmony4d/
-      enabled: false  
+      enabled: true  
       subsample_cameras: 6
     h36m:
       root: /home/g1jruiz/h36m/
-      enabled: true
+      enabled: false
 
 wandb:
   enabled: true
@@ -71,6 +72,7 @@ model:
   mamba_d_conv: 4
   ssm_ratio: 2.0
   camera_head_scale_factor: 1.0  # CLIFF scale factor for weak-perspective depth
+  multi_person: false  # attend over P'*C tokens per sample (set true for multi-person datasets)
 
 weights:
   ra_joints_c: 10.

@@ -18,6 +18,7 @@ class H36MDataset(Dataset):
         chunk_size: int = 100,
         stride: int = 50,
         chunking: bool = True,
+        use_detections: bool = False,
     ):
         self.root = Path(root)
         self.split = split
@@ -33,6 +34,8 @@ class H36MDataset(Dataset):
         self.chunk_size = chunk_size
         self.stride = stride
         self.chunking = chunking
+        self.use_detections = use_detections
+
         self.bm = SmplxLiteV437Coco17()
         self.N_CAMERAS = 4
         self.P = 1  # Human3.6M currently features only 1 person per sequence
@@ -138,13 +141,11 @@ class H36MDataset(Dataset):
             "global_orient": torch.from_numpy(data["root_pose"][start:actual_end]).float().unsqueeze(0),  # (1, L, 3)
             "body_pose": torch.from_numpy(data["body_pose"][start:actual_end]).float().unsqueeze(0),  # (1, L, 63)
             "betas": torch.from_numpy(data["shape"][start:actual_end]).float().unsqueeze(0),  # (1, L, 10)
-            "transl": (torch.from_numpy(data["trans"][start:actual_end]).float() / 1000.0).unsqueeze(0),  # (1, L, 3)
+            "transl": torch.from_numpy(data["trans"][start:actual_end]).float().unsqueeze(0),  # (1, L, 3)
         }
 
-        mhr_params = {}  # Empty dict for H36M
-
         # Compute forward pass to get 3D joints in world coordinates
-        verts_3d_w, joints_3d_w = self.bm(**smpl_params_w)  # (P, L, 17, 3)
+        _, joints_3d_w = self.bm(**smpl_params_w)  # (P, L, 17, 3)
 
         smpl_params_w.update(
             {
@@ -170,8 +171,13 @@ class H36MDataset(Dataset):
             + t[None, None, :, None, :]
         )  # (P, L, C, 17, 3)
 
-        # 2D projection
-        joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)  # (P, L, C, 17, 2)
+        if self.use_detections:
+            detections_2d = torch.load(self.root / "detected_joints" / f"{sequence_name}.pt", weights_only=True)[:, start:actual_end]
+            joints_2d = detections_2d[..., :2]
+            confidence_scores = detections_2d[..., 2]
+        else:
+            joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)  # (P, L, C, 17, 2)
+            confidence_scores = torch.ones_like(joints_2d[..., 0:1])
 
         # Produce bounding boxes
         bbx_xys, bbx_xyxy = kps_to_bbx(
@@ -226,10 +232,10 @@ class H36MDataset(Dataset):
             imgfeat=imgfeat,
             joints_3d_c=joints_3d_c,
             smpl_params_w=smpl_params_w,
-            mhr_params=mhr_params,
             intrinsics=intrinsics_exp,
             extrinsics=extrinsics_exp,
             joints_2d=joints_2d,
+            confidence_scores=confidence_scores,
             bbx_xys=bbx_xys,
             bbx_xyxy=bbx_xyxy,
             mask=mask,

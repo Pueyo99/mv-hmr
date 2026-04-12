@@ -112,6 +112,8 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
     dataset_cfg = cfg.datasets.train if split == "train" else cfg.datasets.val
     chunk_size = cfg.datasets.chunk_size
     stride = cfg.datasets.stride
+    use_detections = cfg.datasets.use_detections
+
 
     if "chi3d" in dataset_cfg and dataset_cfg.chi3d.enabled:
         if split == "train":
@@ -120,6 +122,7 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
                 split=split,
                 chunk_size=chunk_size,
                 stride=stride,
+                use_detections=use_detections,
             )
             loaders["chi3d"] = DataLoader(chi3d, **loader_kwargs, batch_size=batch_size)
             log.info(f"CHI3D {split}: {len(chi3d)} chunks")
@@ -133,6 +136,7 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
             split=split,
             chunk_size=chunk_size,
             stride=stride,
+            use_detections=use_detections,
             subsample_cameras=sub_cam,
         )
         loaders["harmony4d"] = DataLoader(h4d, **loader_kwargs, batch_size=batch_size)
@@ -144,6 +148,7 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
             split=split,
             chunk_size=chunk_size,
             stride=stride,
+            use_detections=use_detections,
         )
         loaders["h36m"] = DataLoader(h36m, **loader_kwargs, batch_size=batch_size * 2)
         log.info(f"H36M {split}: {len(h36m)} chunks")

@@ -18,6 +18,7 @@ class Harmony4DDataset(Dataset):
         stride: int = 50,
         subsample_cameras: int = 0,
         chunking: bool = True,
+        use_detections: bool = False,
     ):
         self.root = Path(root)
         self.split = split if split == "train" else "test"
@@ -44,6 +45,8 @@ class Harmony4DDataset(Dataset):
         self.stride = stride
         self.subsample_cameras = subsample_cameras
         self.chunking = chunking
+        self.use_detections = use_detections
+
         self.bm = SmplxLiteV437Coco17()
         self.N_CAMERAS = 20
 
@@ -140,15 +143,6 @@ class Harmony4DDataset(Dataset):
             if k not in ["body_pose", "global_orient"]:
                 smpl_params_w[k] = v[:, start:actual_end]
 
-        # --- MHR params ---
-        # Harmony4D stores mhr_params as a list of dicts (one per person).
-        # Stack into (P, L, D) tensors to match CHI3D format.
-        mhr_raw = data["mhr_params"]
-        mhr_params = {}
-        for k in mhr_raw[0].keys():
-            mhr_params[k] = torch.stack([mhr_raw[p][k] for p in range(P)])[
-                :, start:actual_end
-            ]
 
         # --- Compute joints_3d in camera frame ---
         # Get world-frame 3D joints via SMPLX forward pass
@@ -156,7 +150,7 @@ class Harmony4DDataset(Dataset):
             k: smpl_params_w[k]
             for k in ["body_pose", "global_orient", "transl", "betas"]
         }
-        verts_3d_w, joints_3d_w = self.bm(**bm_kwargs)  # (P, L, 17, 3)
+        _, joints_3d_w = self.bm(**bm_kwargs)  # (P, L, 17, 3)
 
         # Transform world joints to each camera frame: (P, L, C, 17, 3)
         R = extrinsics[:, :3, :3]  # (C, 3, 3)
@@ -173,8 +167,15 @@ class Harmony4DDataset(Dataset):
             + t[None, None, :, None, :]
         )  # (P, L, C, 17, 3)
 
-        # --- 2D projection ---
-        joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)  # (P, L, C, 17, 2)
+        if self.use_detections:
+            detections_2d = torch.load(self.root / "detected_joints" / f"{sequence_name}.pt", weights_only=True)[:, start:actual_end]
+            joints_2d = detections_2d[..., :2]
+            confidence_scores = detections_2d[..., 2]
+
+        else:
+            joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)  # (P, L, C, 17, 2)
+            confidence_scores = torch.ones_like(joints_2d[..., 0:1])
+
 
         # Use Harmony4D image dimensions
         img_height, img_width = 2160, 3840
@@ -203,12 +204,11 @@ class Harmony4DDataset(Dataset):
             imgfeat = pad(imgfeat)
             joints_3d_c = pad(joints_3d_c)
             joints_2d = pad(joints_2d)
+            confidence_scores = pad(confidence_scores)
             bbx_xys = pad(bbx_xys)
             bbx_xyxy = pad(bbx_xyxy)
             for k in smpl_params_w:
                 smpl_params_w[k] = pad(smpl_params_w[k])
-            for k in mhr_params:
-                mhr_params[k] = pad(mhr_params[k])
             mask = torch.cat(
                 [mask, torch.zeros((P, pad_l, C), dtype=torch.bool)], dim=1
             )
@@ -232,10 +232,10 @@ class Harmony4DDataset(Dataset):
             imgfeat=imgfeat,
             joints_3d_c=joints_3d_c,
             smpl_params_w=smpl_params_w,
-            mhr_params=mhr_params,
             intrinsics=intrinsics_exp,
             extrinsics=extrinsics_exp,
             joints_2d=joints_2d,
+            confidence_scores=confidence_scores,
             bbx_xys=bbx_xys,
             bbx_xyxy=bbx_xyxy,
             mask=mask,
