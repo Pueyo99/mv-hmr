@@ -48,6 +48,7 @@ class MVHMRConfig:
     orient_dim: int = 6
     betas_dim: int = 10
     expression_dim: int = 10
+    multi_person: bool = False  # attend over P'*C tokens per sample (requires ptr at runtime)
 
     # Camera Head Parameters
     camera_hidden_dim: int = 256
@@ -159,6 +160,8 @@ class PredictionHeads(nn.Module):
             pose_dim=55,
             expression_dim=self.cfg.expression_dim,
             dropout=self.cfg.dropout,
+            num_heads=self.cfg.num_heads,
+            multi_person=self.cfg.multi_person,
         )
         self.camera_head = CameraHead(
             token_dim=self.cfg.embedding_dim,
@@ -174,8 +177,9 @@ class PredictionHeads(nn.Module):
         K: Optional[torch.Tensor] = None,
         extrinsics: Optional[torch.Tensor] = None,
         mask: Optional[torch.Tensor] = None,
+        ptr: Optional[torch.Tensor] = None,
     ):
-        smplx_pred = self.smplx_head(out_tokens, extrinsics=extrinsics)
+        smplx_pred = self.smplx_head(out_tokens, extrinsics=extrinsics, mask=mask, ptr=ptr)
         camera_pred = self.camera_head(
             out_tokens,
             bbx_xys=bbx_xys,
@@ -213,6 +217,7 @@ class MVHMR(nn.Module):
         img_size: torch.Tensor = None,
         bbx_xys: torch.Tensor = None,
         mask: Optional[torch.Tensor] = None,
+        ptr: Optional[torch.Tensor] = None,
     ):
         query_token, context = self.encoder(keypoints, cliffcam, imgfeat)
         out_tokens = self.decoder(query_token, context, E, K, img_size)
@@ -222,5 +227,6 @@ class MVHMR(nn.Module):
             K=K,
             extrinsics=E,
             mask=mask,
+            ptr=ptr,
         )
         return output

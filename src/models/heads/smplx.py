@@ -2,7 +2,144 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from pytorch3d.transforms import rotation_6d_to_matrix, matrix_to_rotation_6d
+
+
+class ViewPersonAggregator(nn.Module):
+    """Cross-attention aggregation: (P_total, L, C, D) -> (P_total, L, D).
+
+    Two modes controlled by `multi_person`:
+
+    - False (default): each person attends only over its own C camera views.
+      Batch dim for SDPA is P_total * L. Suitable for single-person datasets.
+
+    - True: each person attends over all P' * C tokens from its own sample
+      (people + cameras). Requires `ptr` at forward time to recover the
+      (B, P') structure from the flat P_total = B * P' dimension.
+      Assumes uniform P' across the batch.
+
+    In multi_person mode, max_people independent queries break person-slot symmetry.
+    In single-person mode, a single shared query is used (no symmetry to break).
+    """
+
+    def __init__(
+        self,
+        token_dim: int,
+        num_heads: int = 8,
+        dropout: float = 0.1,
+        max_people: int = 10,
+        multi_person: bool = True,
+    ):
+        super().__init__()
+        assert token_dim % num_heads == 0
+        self.num_heads = num_heads
+        self.head_dim = token_dim // num_heads
+        self.token_dim = token_dim
+        self.multi_person = multi_person
+
+        # One independently learned query per person slot — breaks permutation symmetry
+        self.query = nn.Parameter(torch.zeros(max_people, token_dim))
+        nn.init.trunc_normal_(self.query, std=0.02)
+
+        self.norm = nn.LayerNorm(token_dim)
+        self.q_proj = nn.Linear(token_dim, token_dim)
+        self.k_proj = nn.Linear(token_dim, token_dim)
+        self.v_proj = nn.Linear(token_dim, token_dim)
+        self.out_proj = nn.Linear(token_dim, token_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor = None,
+        ptr: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """Aggregate camera (and optionally person) context per person per frame.
+
+        Args:
+            x: (P_total, L, C, D) input tokens
+            mask: (P_total, L, C) bool — True = valid camera, False = padded
+            ptr: (B+1,) int — sample boundaries from torch_geometric batching.
+                 Required when multi_person=True; ignored otherwise.
+
+        Returns:
+            (P_total, L, D) aggregated tokens
+        """
+        x_norm = self.norm(x)
+        if self.multi_person and ptr is not None:
+            return self._forward_multi(x, x_norm, mask, ptr)
+        return self._forward_single(x, x_norm, mask)
+
+    def _forward_single(
+        self, x: torch.Tensor, x_norm: torch.Tensor, mask: torch.Tensor = None
+    ) -> torch.Tensor:
+        """Each person attends over its own C cameras. Batch = P_total * L."""
+        P, L, C, D = x.shape
+        H, Dh = self.num_heads, self.head_dim
+
+        # Single shared query expanded over P and L — no per-slot identity needed
+        # since the single-person path has no cross-person symmetry to break.
+        q = self.q_proj(
+            self.query[0].reshape(1, 1, D).expand(P, L, D)  # (P, L, D)
+        ).reshape(P * L, 1, H, Dh).transpose(1, 2)          # (P*L, H, 1, Dh)
+
+        k = self.k_proj(x_norm).reshape(P * L, C, H, Dh).transpose(1, 2)  # (P*L, H, C, Dh)
+        v = self.v_proj(x_norm).reshape(P * L, C, H, Dh).transpose(1, 2)  # (P*L, H, C, Dh)
+
+        attn_bias = None
+        if mask is not None:
+            invalid = ~mask.reshape(P * L, C)
+            attn_bias = torch.zeros(P * L, 1, 1, C, device=x.device, dtype=x.dtype)
+            attn_bias.masked_fill_(invalid[:, None, None, :], float("-inf"))
+
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
+        # (P*L, H, 1, Dh) -> (P*L, D) -> (P, L, D)
+        out = out.squeeze(2).reshape(P * L, D)
+        out = self.dropout(self.out_proj(out))
+        return out.reshape(P, L, D)
+
+    def _forward_multi(
+        self,
+        x: torch.Tensor,
+        x_norm: torch.Tensor,
+        mask: torch.Tensor,
+        ptr: torch.Tensor,
+    ) -> torch.Tensor:
+        """Each person attends over all P' * C tokens from its own sample.
+        Batch = B * L, key sequence = P' * C.
+        """
+        P_total, L, C, D = x.shape
+        H, Dh = self.num_heads, self.head_dim
+        B = len(ptr) - 1
+        P_prime = (ptr[1] - ptr[0]).item()  # people per sample (uniform)
+
+        # Reshape to (B, P', L, C, D)
+        x_norm_b = x_norm.reshape(B, P_prime, L, C, D)
+
+        # Queries: first P' slots, expand over B and L -> (B*L, P', D)
+        q = self.q_proj(
+            self.query[:P_prime].unsqueeze(0).unsqueeze(0).expand(B, L, P_prime, D)
+        ).reshape(B * L, P_prime, H, Dh).transpose(1, 2)  # (B*L, H, P', Dh)
+
+        # Keys/Values: (B, P', L, C, D) -> (B, L, P'*C, D) -> (B*L, P'*C, H, Dh)
+        k = self.k_proj(x_norm_b).permute(0, 2, 1, 3, 4).reshape(B, L, P_prime * C, D)
+        v = self.v_proj(x_norm_b).permute(0, 2, 1, 3, 4).reshape(B, L, P_prime * C, D)
+        k = k.reshape(B * L, P_prime * C, H, Dh).transpose(1, 2)  # (B*L, H, P'*C, Dh)
+        v = v.reshape(B * L, P_prime * C, H, Dh).transpose(1, 2)  # (B*L, H, P'*C, Dh)
+
+        attn_bias = None
+        if mask is not None:
+            # mask: (P_total, L, C) -> (B, P', L, C) -> (B*L, P'*C)
+            invalid = ~mask.reshape(B, P_prime, L, C).permute(0, 2, 1, 3).reshape(B * L, P_prime * C)
+            attn_bias = torch.zeros(B * L, 1, 1, P_prime * C, device=x.device, dtype=x.dtype)
+            attn_bias.masked_fill_(invalid[:, None, None, :], float("-inf"))
+
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
+        # (B*L, H, P', Dh) -> (B*L, P', D) -> (B, P', L, D) -> (P_total, L, D)
+        out = out.transpose(1, 2).reshape(B * L, P_prime, D)
+        out = self.dropout(self.out_proj(out))
+        return out.reshape(B, L, P_prime, D).permute(0, 2, 1, 3).reshape(P_total, L, D)
 
 
 class SMPLXHead(nn.Module):
@@ -35,6 +172,9 @@ class SMPLXHead(nn.Module):
         pose_dim: int = 54,  # Total joints including global_orient
         expression_dim: int = 10,
         dropout: float = 0.1,
+        num_heads: int = 8,
+        max_people: int = 10,
+        multi_person: bool = False,
     ):
         """Initialize SMPL-X head.
 
@@ -53,7 +193,10 @@ class SMPLXHead(nn.Module):
         self.body_pose_joints = pose_dim - 1  # Body joints excluding global_orient
         self.expression_dim = expression_dim
 
-        # Betas head - aggregates across L, C dimensions to get (P, 10)
+        # View-person aggregator: cross-attention over joint (P,C) context (P,L,C,D) -> (P,L,D)
+        self.camera_agg = ViewPersonAggregator(token_dim, num_heads, dropout, max_people, multi_person)
+
+        # Betas head - aggregates across L dimension to get (P, 10)
         self.betas_head = nn.Sequential(
             nn.LayerNorm(token_dim),
             nn.Linear(token_dim, token_dim),
@@ -72,7 +215,7 @@ class SMPLXHead(nn.Module):
             nn.Linear(token_dim, 6),  # 1 joint × 6D rotation
         )
 
-        # Body pose head (excluding global_orient) - outputs (P, L, C, J*6), then aggregates C
+        # Body pose head (excluding global_orient) - projects aggregated token to (P, L, J*6)
         self.pose_head = nn.Sequential(
             nn.LayerNorm(token_dim),
             nn.Linear(token_dim, token_dim),
@@ -120,7 +263,11 @@ class SMPLXHead(nn.Module):
         return orient_w
 
     def forward(
-        self, tokens: torch.Tensor, extrinsics: torch.Tensor = None
+        self,
+        tokens: torch.Tensor,
+        extrinsics: torch.Tensor = None,
+        mask: torch.Tensor = None,
+        ptr: torch.Tensor = None,
     ) -> dict:
         """Forward pass of SMPL-X head.
 
@@ -128,52 +275,52 @@ class SMPLXHead(nn.Module):
             tokens: (P, L, C, D) output tokens from cross-attention decoder
             extrinsics: (P, L, C, 3, 4) camera extrinsic matrices, required for
                        camera-to-world orientation transform
+            mask: (P, L, C) bool — True = valid camera, False = padded
 
         Returns:
             Dictionary containing:
                 - betas: (P, 10)
                 - pose: (P, L, J, 6) - Full pose [global_orient + body joints], backward compat
-                - global_orient: (P, L, 6) - Averaged world-space orientation
+                - global_orient_w: (P, L, 6) - Averaged world-space orientation
                 - body_pose: (P, L, J-1, 6) - Body joints
                 - expression: (P, L, 10)
-                - global_orient_cam: (P, L, C, 6) - Per-view camera-space orientation
-                - global_orient_w_per_cam: (P, L, C, 6) - Per-view world-space orientation
+                - global_orient_c: (P, L, C, 6) - Per-view camera-space orientation
         """
         P, L, C, D = tokens.shape
 
-        # Betas: aggregate across L and C dimensions
-        betas = self.betas_head(tokens).mean(dim=(1, 2)) # (P, 10)
+        # Aggregate camera dimension once for all coordinate-independent heads
+        agg = self.camera_agg(tokens, mask, ptr)  # (P, L, D)
 
-        # Global orientation: predict per camera view in camera coordinates
-        orient_cam = self.orient_head(tokens)  # (P, L, C, 6)
+        # Betas: aggregate across L after camera aggregation
+        betas = self.betas_head(agg).mean(dim=1)  # (P, 10)
 
-        # Transform camera-space orient to world-space per camera
-        orient_w_per_cam = self.camera_to_world_orient(
-                orient_cam, extrinsics
-            )  # (P, L, C, 6)
-
-        # Average across cameras to get final world orientation
-        global_orient = orient_w_per_cam.mean(dim=2)  # (P, L, 6)
-
-        # Body pose: aggregate across C (coordinate-system independent)
-        body_pose = self.pose_head(tokens)  # (P, L, C, body_joints*6)
-        body_pose = body_pose.mean(dim=2)  # (P, L, body_joints*6)
+        # Body pose: coordinate-system independent, use aggregated tokens
+        body_pose = self.pose_head(agg)                      # (P, L, body_joints*6)
         body_pose = body_pose.reshape(P, L, self.body_pose_joints, 6)  # (P, L, J-1, 6)
 
-        # Reconstruct full pose tensor for backward compatibility with loss
-        pose = torch.cat(
-            [global_orient.unsqueeze(2), body_pose], dim=2
-        )  # (P, L, J, 6)
+        # Global orientation: predict per camera view in camera coordinates,
+        # then transform to world and apply masked mean across cameras
+        orient_cam = self.orient_head(tokens)  # (P, L, C, 6)
+        orient_w_per_cam = self.camera_to_world_orient(orient_cam, extrinsics)  # (P, L, C, 6)
 
-        # Expression: aggregate across C
-        expression = self.expression_head(tokens)  # (P, L, C, 10)
-        expression = expression.mean(dim=2)  # (P, L, 10)
+        if mask is not None:
+            mask_f = mask.unsqueeze(-1).float()              # (P, L, C, 1)
+            num_valid = mask_f.sum(dim=2).clamp(min=1)       # (P, L, 1)
+            global_orient = (orient_w_per_cam * mask_f).sum(dim=2) / num_valid  # (P, L, 6)
+        else:
+            global_orient = orient_w_per_cam.mean(dim=2)     # (P, L, 6)
+
+        # Reconstruct full pose tensor for backward compatibility with loss
+        pose = torch.cat([global_orient.unsqueeze(2), body_pose], dim=2)  # (P, L, J, 6)
+
+        # Expression: use aggregated tokens
+        expression = self.expression_head(agg)               # (P, L, 10)
 
         return {
             "betas": betas,
-            "pose": pose,  # Full pose including global_orient (backward compat)
-            "global_orient_w": global_orient,  # Averaged world orient
-            "body_pose": body_pose,  # Body joints only
+            "pose": pose,              # Full pose including global_orient (backward compat)
+            "global_orient_w": global_orient,
+            "body_pose": body_pose,
             "expression": expression,
             "global_orient_c": orient_cam,  # Per-view camera-space
         }
