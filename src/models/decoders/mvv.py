@@ -238,10 +238,12 @@ class SS2D_MVV(nn.Module):
         self.out_proj = nn.Linear(d_inner, d_model, bias=False)
         self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
-    def _forward_core(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_core(self, x: torch.Tensor, conf_score: torch.Tensor = None) -> torch.Tensor:
         """MultiView CrossScan -> SelectiveScan -> CrossMerge -> Norm.
 
         x: (P, d_inner, L, C) -> (P, L, C, d_inner)
+        conf_score: optional (P, L, C) in [0, 1] — scales the SSM B matrix to
+            down-weight low-confidence positions when writing into the hidden state.
         """
         P, D, L, C = x.shape
         N = self.d_state
@@ -266,7 +268,17 @@ class SS2D_MVV(nn.Module):
         Ds = self.Ds.float()
         delta_bias = self.dt_projs_bias.view(-1).float()
 
-        # 4. Selective scan
+        # 4. Confidence-modulated B matrix:
+        # Scale how strongly each (frame, camera) position writes into the hidden
+        # state. Low-confidence positions contribute less to state updates while
+        # still passing information through the recurrent dynamics.
+        if conf_score is not None:
+            # conf_score: (P, L, C) -> flatten to (P, 1, 1, S) to broadcast over K and d_state
+            # Cast to Bs dtype to avoid fp32/fp16 mismatch in the selective_scan CUDA kernel
+            conf_flat = conf_score.reshape(P, L * C).view(P, 1, 1, S).to(Bs.dtype)
+            Bs = Bs * conf_flat  # (P, K, d_state, S)
+
+        # 5. Selective scan
         ys = _selective_scan(
             xs_flat,
             dts_flat,
@@ -286,8 +298,11 @@ class SS2D_MVV(nn.Module):
         y = self.out_norm(y)
         return y
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """x: (P, L, C, D) -> (P, L, C, D)."""
+    def forward(self, x: torch.Tensor, conf_score: torch.Tensor = None) -> torch.Tensor:
+        """x: (P, L, C, D) -> (P, L, C, D).
+
+        conf_score: optional (P, L, C) keypoint confidence, forwarded to _forward_core.
+        """
         x = self.in_proj(x)
         x, z = x.chunk(2, dim=-1)
         z = self.act(z)
@@ -296,7 +311,7 @@ class SS2D_MVV(nn.Module):
         x = self.conv2d(x)
         x = self.act(x)
 
-        y = self._forward_core(x)  # (P, L, C, d_inner)
+        y = self._forward_core(x, conf_score=conf_score)  # (P, L, C, d_inner)
         y = y * z
         return self.dropout(self.out_proj(y))
 
@@ -347,10 +362,10 @@ class MVVScanDecoderLayer(nn.Module):
         self.dropout_layer = nn.Dropout(dropout)
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
-    def forward(self, x, **kwargs):
+    def forward(self, x, conf_score=None, **kwargs):
         # 1. SS2D with multi-view scanning
         x_norm = self.norm_ss2d(x)
-        ss2d_out = self.ss2d(x_norm)
+        ss2d_out = self.ss2d(x_norm, conf_score=conf_score)
         x = x + self.drop_path(ss2d_out)
 
         # 2. FFN
@@ -400,10 +415,10 @@ class MVVScanDecoder(nn.Module):
         )
         self.norm = nn.LayerNorm(token_dim, eps=1e-6)
 
-    def forward(self, queries, context, **kwargs):
+    def forward(self, queries, context, conf_score=None, **kwargs):
         # Fuse queries (2D keypoints + CLIFF cam) and context (image features)
         # by simply adding them.
         x = queries + context
         for layer in self.layers:
-            x = layer(x)
+            x = layer(x, conf_score=conf_score)
         return self.norm(x)

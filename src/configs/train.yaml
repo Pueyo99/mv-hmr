@@ -6,18 +6,23 @@ defaults:
 datasets:
   chunk_size: 100   # number of frames per training window
   stride: 100        # step between chunk starts
-  use_detections: true
+  use_detections: false
   train:
     chi3d:
       root: /home/g1jruiz/chi3d/
       enabled: false
     harmony4d:
       root: /home/g1jruiz/harmony4d/
-      enabled: true
+      enabled: false
       subsample_cameras: 6
     h36m:
       root: /home/g1jruiz/h36m/
       enabled: true
+    egohumans:
+      root: /home/g1jruiz/egohumans/
+      enabled: false
+      subsample_cameras: 6
+
   val:
     harmony4d:
       root: /home/g1jruiz/harmony4d/
@@ -26,6 +31,11 @@ datasets:
     h36m:
       root: /home/g1jruiz/h36m/
       enabled: false
+    egohumans:
+      root: /home/g1jruiz/egohumans/
+      enabled: false
+      subsample_cameras: 6
+
 
 wandb:
   enabled: true
@@ -57,7 +67,7 @@ val:
   val_freq: 10
   batch_size: 32
   num_workers: 4
-  patience : 3
+  patience : 100
 
 model:
   embedding_dim: 512

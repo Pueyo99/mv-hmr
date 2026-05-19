@@ -39,3 +39,4 @@ model:
   mamba_d_conv: 4
   ssm_ratio: 2.0
   camera_head_scale_factor: 1.0  # CLIFF scale factor for weak-perspective depth
+  multi_person: false  # attend over P'*C tokens per sample (set true for multi-person datasets)

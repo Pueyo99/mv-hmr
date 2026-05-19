@@ -20,9 +20,13 @@ class CHI3Dataset(Dataset):
         split: Literal["train"] = "train",
         chunk_size: int = 100,
         stride: int = 50,
+        chunking: bool = True,
+        use_detections: bool = False,
     ):
         self.root = Path(root)
         self.split = split
+        self.chunking = chunking
+        self.use_detections = use_detections
 
         if self.split != "train":
             raise ValueError(
@@ -110,6 +114,7 @@ class CHI3Dataset(Dataset):
         verts_3d_c, joints_3d_c = self.bm(**bm_kwargs)
 
         joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)
+        confidence_scores = torch.ones_like(joints_2d[..., 0])
 
         # Use standard CHI3D image dimensions (avoids blocking video I/O in multi-GPU training)
         img_height, img_width = 900, 900
@@ -177,6 +182,7 @@ class CHI3Dataset(Dataset):
             intrinsics=intrinsics,
             extrinsics=extrinsics,
             joints_2d=joints_2d,
+            confidence_scores=confidence_scores,
             bbx_xys=bbx_xys,
             bbx_xyxy=bbx_xyxy,
             imgfeat=imgfeat,

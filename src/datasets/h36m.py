@@ -171,13 +171,14 @@ class H36MDataset(Dataset):
             + t[None, None, :, None, :]
         )  # (P, L, C, 17, 3)
 
+        detections_2d = torch.load(self.root / "detected_joints" / f"{sequence_name}.pt", weights_only=True)[:, start:actual_end]
         if self.use_detections:
-            detections_2d = torch.load(self.root / "detected_joints" / f"{sequence_name}.pt", weights_only=True)[:, start:actual_end]
             joints_2d = detections_2d[..., :2]
             confidence_scores = detections_2d[..., 2]
         else:
             joints_2d = multicam_3d_to_2d(joints_3d_c, intrinsics)  # (P, L, C, 17, 2)
-            confidence_scores = torch.ones_like(joints_2d[..., 0:1])
+            #confidence_scores = detections_2d[..., 2]
+            confidence_scores = torch.ones_like(joints_2d[..., 0])
 
         # Produce bounding boxes
         bbx_xys, bbx_xyxy = kps_to_bbx(

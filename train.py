@@ -17,7 +17,7 @@ from torch_geometric.loader import DataLoader
 # Prevent DataLoader multiprocessing from running out of file descriptors (ancdata error)
 torch.multiprocessing.set_sharing_strategy("file_system")
 
-from src.datasets import CHI3Dataset, Harmony4DDataset, H36MDataset, InterleavedLoader
+from src.datasets import CHI3Dataset, Harmony4DDataset, H36MDataset, EgoHumansDataset, InterleavedLoader
 from src.smplx_loss import SMPLXLoss
 from src.metrics import SMPLMetric
 from src.models.mvhmr import MVHMR
@@ -152,6 +152,21 @@ def build_dataloader(cfg: DictConfig, split: str) -> InterleavedLoader:
         )
         loaders["h36m"] = DataLoader(h36m, **loader_kwargs, batch_size=batch_size * 2)
         log.info(f"H36M {split}: {len(h36m)} chunks")
+
+    if "egohumans" in dataset_cfg and dataset_cfg.egohumans.enabled:
+        sub_cam = dataset_cfg.egohumans.get("subsample_cameras", 0)
+        egohumans = EgoHumansDataset(
+            root=dataset_cfg.egohumans.root,
+            split=split,
+            chunk_size=chunk_size,
+            stride=stride,
+            use_detections=use_detections,
+            subsample_cameras=sub_cam,
+        )
+        loaders["egohumans"] = DataLoader(
+            egohumans, **loader_kwargs, batch_size=batch_size // 2
+        )
+        log.info(f"EgoHumans {split}: {len(egohumans)} chunks")
 
     if not loaders:
         raise ValueError(f"No datasets enabled in config for split {split}")

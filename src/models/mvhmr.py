@@ -19,7 +19,8 @@ class MVHMRConfig:
     """
 
     # Input dimensions
-    kps_dim: int = 17 * 2
+    kps_dim: int = 17 * 3
+    conf_dim: int = 17
     cliff_dim: int = 3
     imgfeat_dim: int = 1024
     embedding_dim: int = 512
@@ -62,6 +63,10 @@ class Encoder(nn.Module):
         self.kps_encoder = Mlp(
             in_features=self.cfg.kps_dim, out_features=self.cfg.embedding_dim
         )
+        # self.conf_encoder = Mlp(
+        #     in_features=self.cfg.conf_dim, out_features=self.cfg.embedding_dim
+        # )
+
         self.cliffcam_encoder = Mlp(
             in_features=self.cfg.cliff_dim, out_features=self.cfg.embedding_dim
         )
@@ -78,13 +83,16 @@ class Encoder(nn.Module):
         visible_mask = keypoints[..., [2]] > 0.5
         keypoints[~visible_mask[..., 0]] = 0
 
-        kps_token = self.kps_encoder(keypoints[..., :2].reshape(P, L, C, -1))
+        kps_token = self.kps_encoder(keypoints[..., :3].reshape(P, L, C, -1))
         cliff_token = self.cliffcam_encoder(cliffcam)
         img_token = self.img_encoder(imgfeat)
 
+        # Per-(frame, camera) mean confidence: (P, L, C)
+        conf_score = keypoints[..., 2].mean(dim=-1)
+
         query_token = kps_token + cliff_token
         context = img_token
-        return query_token, context
+        return query_token, context, conf_score
 
 
 class MainDecoder(nn.Module):
@@ -135,7 +143,7 @@ class MainDecoder(nn.Module):
                 **_base_kwargs,
             )
 
-    def forward(self, queries, context, E, K, img_size):
+    def forward(self, queries, context, E, K, img_size, conf_score=None):
         if self.cfg.decoder_type == "mvmp_mvv_scan":
             # Fuse queries + context, then run MVMP (multi-person attention)
             x = queries + context
@@ -143,10 +151,12 @@ class MainDecoder(nn.Module):
             # MVV internally does queries + context, so pass x and zeros
             # to avoid doubling the signal
             return self.decoder(
-                queries=x, context=torch.zeros_like(x), E=E, K=K, img_size=img_size
+                queries=x, context=torch.zeros_like(x), E=E, K=K, img_size=img_size,
+                conf_score=conf_score,
             )
         return self.decoder(
-            queries=queries, context=context, E=E, K=K, img_size=img_size
+            queries=queries, context=context, E=E, K=K, img_size=img_size,
+            conf_score=conf_score,
         )
 
 
@@ -219,8 +229,8 @@ class MVHMR(nn.Module):
         mask: Optional[torch.Tensor] = None,
         ptr: Optional[torch.Tensor] = None,
     ):
-        query_token, context = self.encoder(keypoints, cliffcam, imgfeat)
-        out_tokens = self.decoder(query_token, context, E, K, img_size)
+        query_token, context, conf_score = self.encoder(keypoints, cliffcam, imgfeat)
+        out_tokens = self.decoder(query_token, context, E, K, img_size, conf_score=conf_score)
         output = self.prediction_heads(
             out_tokens,
             bbx_xys=bbx_xys,

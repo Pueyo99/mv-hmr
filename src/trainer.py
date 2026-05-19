@@ -90,6 +90,7 @@ class Trainer:
                     img_size=batch["img_size"],
                     bbx_xys=batch["bbx_xys"],
                     mask=batch["mask"],
+                    ptr=batch["ptr"],
                 )
 
                 # Compute loss
@@ -241,6 +242,7 @@ class Trainer:
                     img_size=batch["img_size"],
                     bbx_xys=batch.get("bbx_xys"),
                     mask=batch["mask"],
+                    ptr=batch["ptr"],
                 )
 
                 # Convert predictions from 6D rotation to axis-angle for metrics
@@ -278,11 +280,9 @@ class Trainer:
         # with torch.no_grad():
         #    _, gt_j3d = self.smplx(**batch["smpl_params_c"])
 
-        gt_j2d = multicam_3d_to_2d(batch["joints_3d_c"], batch["intrinsics"])
-
-        # Add confidence channel (all keypoints fully visible)
-        confidence = torch.ones_like(gt_j2d[..., 0:1])  # (P, L, C, 17, 1)
-        kps_with_conf = torch.cat([gt_j2d, confidence], dim=-1)  # (P, L, C, 17, 3)
+        joints_2d = batch["joints_2d"]
+        confidence = batch["confidence_scores"].unsqueeze(-1)
+        kps_with_conf = torch.cat([joints_2d, confidence], dim=-1)  # (P, L, C, 17, 3)
 
         # Normalize keypoints to [0, 1] with respect to bounding boxes
         normalized_kps = normalize_kp2d(
