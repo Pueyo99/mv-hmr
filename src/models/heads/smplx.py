@@ -233,6 +233,16 @@ class SMPLXHead(nn.Module):
             nn.Linear(token_dim // 2, expression_dim),
         )
 
+        # Contact head — predicts static confidence logits for 6 contact joints:
+        # [L_Ankle(7), L_Foot(10), R_Ankle(8), R_Foot(11), L_Wrist(20), R_Wrist(21)]
+        self.contact_head = nn.Sequential(
+            nn.LayerNorm(token_dim),
+            nn.Linear(token_dim, token_dim // 2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(token_dim // 2, 6),
+        )
+
     def camera_to_world_orient(
         self,
         orient_cam: torch.Tensor,
@@ -316,6 +326,9 @@ class SMPLXHead(nn.Module):
         # Expression: use aggregated tokens
         expression = self.expression_head(agg)               # (P, L, 10)
 
+        # Contact: static confidence logits for 6 contact joints
+        static_conf_logits = self.contact_head(agg)          # (P, L, 6)
+
         return {
             "betas": betas,
             "pose": pose,              # Full pose including global_orient (backward compat)
@@ -323,4 +336,5 @@ class SMPLXHead(nn.Module):
             "body_pose": body_pose,
             "expression": expression,
             "global_orient_c": orient_cam,  # Per-view camera-space
+            "static_conf_logits": static_conf_logits,
         }

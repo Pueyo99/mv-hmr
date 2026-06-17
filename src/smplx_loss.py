@@ -410,6 +410,25 @@ class SMPLXLoss(nn.Module):
                 transl=targets["transl"],
             )
 
+        # --- Contact loss (computed here to reuse gt_joints_w) ---
+        contact_loss = torch.zeros(1, device=pred_verts_w.device, dtype=pred_verts_w.dtype).squeeze()
+        if "static_conf_logits" in preds and self.weights.get("contact", 0.0) > 0.0:
+            from src.utils.postprocess import get_static_joint_mask
+            import torch.nn.functional as F
+            _contact_joint_ids = [7, 10, 8, 11, 20, 21]
+            gt_contact_j3d = gt_joints_w[:, :, _contact_joint_ids]          # (P, L, 6, 3)
+            static_gt = get_static_joint_mask(gt_contact_j3d, vel_thr=0.25, repeat_last=True)  # (P, L, 6)
+            temporal_mask_contact = mask.any(dim=-1) if mask is not None else None
+            temporal_mask_contact = (temporal_mask_contact & pred_finite_mask) if temporal_mask_contact is not None else pred_finite_mask
+            pred_logits = preds["static_conf_logits"].float()                # (P, L, 6)
+            if temporal_mask_contact is not None:
+                contact_loss = F.binary_cross_entropy_with_logits(
+                    pred_logits[temporal_mask_contact],
+                    static_gt.float()[temporal_mask_contact],
+                )
+            else:
+                contact_loss = F.binary_cross_entropy_with_logits(pred_logits, static_gt.float())
+
         # --- World-space root-aligned losses ---
         temporal_mask = mask.any(dim=-1) if mask is not None else None
         temporal_mask = (temporal_mask & pred_finite_mask) if temporal_mask is not None else pred_finite_mask
@@ -532,6 +551,7 @@ class SMPLXLoss(nn.Module):
             "ra_joints_c": ra_joints_c_loss,
             "verts_2d": verts_2d_loss,
             "joints_2d": joints_2d_loss,
+            "contact": contact_loss,
         }
 
         loss = sum(v * self.weights.get(k, 0.0) for k, v in loss_dict.items())

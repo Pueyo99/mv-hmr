@@ -13,7 +13,7 @@ datasets:
       enabled: false
     harmony4d:
       root: /home/g1jruiz/harmony4d/
-      enabled: false
+      enabled: true
       subsample_cameras: 6
     h36m:
       root: /home/g1jruiz/h36m/
@@ -99,3 +99,4 @@ weights:
   global_orient_c: 0.
   betas: 10.
   pose: 10.
+  contact: 1.0       # BCE loss for static contact confidence prediction
