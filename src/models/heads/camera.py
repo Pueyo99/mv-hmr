@@ -85,7 +85,7 @@ class CameraHead(nn.Module):
         """
         # Force FP32: outdoor camera extrinsics can exceed FP16 range (65504)
         orig_dtype = transl_c.dtype
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.amp.autocast("cuda", enabled=False):
             transl_c = transl_c.float()
             extrinsics = extrinsics.float()
             R = extrinsics[..., :3, :3]  # (P, L, C, 3, 3)

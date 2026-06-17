@@ -101,7 +101,7 @@ class SMPLXLayer(nn.Module):
             v_num = data_struct.v_template.shape[0]
             vert_ids = torch.arange(v_num)
         else:
-            vert_ids = torch.load(PROJ_ROOT / "src/utils/files/smplx_verts437.pt")
+            vert_ids = torch.load(PROJ_ROOT / "src/utils/files/smplx_verts437.pt", weights_only=True)
         self.register_buffer("vert_ids", vert_ids, persistent=False)
 
         # --- Per-vertex buffers (subsetted to 437) ---

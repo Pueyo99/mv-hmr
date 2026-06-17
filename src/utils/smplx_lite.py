@@ -226,7 +226,7 @@ class SmplxLiteV437Coco17(SmplxLite):
         super().__init__(**kwargs)
 
         # Compute mapping (COCO17)
-        smplx2smpl = torch.load(PROJ_ROOT / "body_models/smplx2smpl_sparse.pt")
+        smplx2smpl = torch.load(PROJ_ROOT / "body_models/smplx2smpl_sparse.pt", weights_only=True)
         COCO17_regressor = torch.load(
             PROJ_ROOT / "body_models/smpl_coco17_J_regressor.pt"
         )
@@ -242,7 +242,7 @@ class SmplxLiteV437Coco17(SmplxLite):
         assert len(smplx_vids) == 132
 
         # Verts437
-        smplx_vids2 = torch.load(PROJ_ROOT / "body_models/smplx_verts437.pt")
+        smplx_vids2 = torch.load(PROJ_ROOT / "body_models/smplx_verts437.pt", weights_only=True)
         smplx_vids = torch.cat([smplx_vids, smplx_vids2])
 
         # Update to vertices of interest
