@@ -3,15 +3,24 @@ defaults:
   - _self_
 
 experiment:
-  name: h4d+h36m_mvv  # Updated to match training config
+  name: contact_loss # Updated to match training config
 
 # Evaluation settings
 eval:
   checkpoint: /home/usuaris/imatge/jorge.pueyo/second-publication/mv-hmr/outputs/${experiment.name}/${experiment.name}/checkpoints/best  # Path to checkpoint directory (required, set via CLI or update here)
-  output_dir: predictions/${experiment.name}  # Directory to save predictions
-  split: val 
+  output_dir: predictions/sdf_debug # Directory to save predictions
+  split: val
   batch_size: 1 # Batch size for evaluation
   num_workers: 4  # Number of workers for data loading
+  postprocess: true        # Enable gradient-based postprocessing; false disables it
+  debug: false             # If true, only processes sequence "03_grappling2/030_grappling2"
+  postprocess_cfg:
+    n_iters: 50           # LBFGS outer steps (each runs up to max_iter=6 line-search evals)
+    lr: 0.3               # Learning rate
+    loss_kp_w: 0.5        # 2D reprojection loss weight (GMOF, normalized by bbox size)
+    loss_interpen_w: 10.0 # SDF interpenetration loss weight; 0 disables interpen term
+    sdf_iters: 50         # Number of final LBFGS steps that include SDF loss; 0 disables SDF entirely
+    full_vertices: true   # Use all 10475 SMPL-X vertices for SDF; false uses 437 (faster, less accurate)
 
 datasets:
   chunk_size: 100   # number of frames per training window
@@ -23,7 +32,7 @@ datasets:
       subsample_cameras: 6
     h36m:
       root: /home/g1jruiz/h36m/
-      enabled: true
+      enabled: false
 
 # Model configuration (must match training config for MVHMR)
 model:

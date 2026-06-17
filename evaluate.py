@@ -16,6 +16,7 @@ from src.datasets import Harmony4DDataset, H36MDataset, InterleavedLoader
 from src.models.mvhmr import MVHMR
 from src.utils.bbx import compute_cliff_bbx
 from src.utils.keypoints import normalize_kp2d
+from src.utils.postprocess import postprocess
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +103,9 @@ def load_checkpoint(model, checkpoint_path: str, accelerator: Accelerator):
     log.info("Checkpoint loaded successfully")
 
 
+_DEBUG_SEQUENCE = "03_grappling2/030_grappling2"
+
+
 @torch.no_grad()
 def evaluate_and_save(
     model: MVHMR,
@@ -109,6 +113,9 @@ def evaluate_and_save(
     output_dir: Path,
     device: torch.device,
     accelerator: Accelerator,
+    postprocess: bool = False,
+    debug: bool = False,
+    postprocess_cfg: dict = None,
 ):
     """Run evaluation and save predictions for each sequence.
 
@@ -135,6 +142,9 @@ def evaluate_and_save(
     pr.enable()
 
     for batch_idx, batch in enumerate(pbar):
+        if debug and _DEBUG_SEQUENCE not in batch.sequence_name:
+            continue
+
         # Prepare input observations
         kps_2d = torch.cat(
             [batch["joints_2d"], torch.ones_like(batch["joints_2d"][..., 0:1])],
@@ -170,13 +180,44 @@ def evaluate_and_save(
         global_orient_rotmat = rotation_6d_to_matrix(global_orient_6d)  # (P, L, 3, 3)
         global_orient_aa = matrix_to_axis_angle(global_orient_rotmat)  # (P, L, 3)
 
-        # body_pose: (P, L, 54, 6) -> (P, L, 54, 3) -> (P, L, 162) flattened
-        body_pose_6d = smplx_output["body_pose"]  # (P, L, 54, 6)
-        body_pose_rotmat = rotation_6d_to_matrix(body_pose_6d)  # (P, L, 54, 3, 3)
-        body_pose_aa = matrix_to_axis_angle(body_pose_rotmat)  # (P, L, 54, 3)
-        # Flatten to match SMPL-X format: (P, L, 54*3) = (P, L, 162)
+        # body_pose: (P, L, 53, 6) -> (P, L, 53, 3) -> (P, L, 159) flattened
+        body_pose_6d = smplx_output["body_pose"]  # (P, L, 53, 6)
+        body_pose_rotmat = rotation_6d_to_matrix(body_pose_6d)  # (P, L, 53, 3, 3)
+        body_pose_aa = matrix_to_axis_angle(body_pose_rotmat)  # (P, L, 53, 3)
         P, L, J, _ = body_pose_aa.shape
-        body_pose_flat = body_pose_aa.reshape(P, L, J * 3)  # (P, L, 162)
+        body_pose_flat = body_pose_aa.reshape(P, L, J * 3)  # (P, L, 159)
+
+        # Optional contact-based translation postprocessing
+        transl_w = camera_output["transl_w"]  # (P, L, 3)
+        if postprocess and "static_conf_logits" in smplx_output:
+            pp_inputs = {
+                "smpl_params": {
+                    "body_pose":     body_pose_aa[:, :, :21].reshape(P, L, 63),
+                    "betas":         smplx_output["betas"],
+                    "global_orient": global_orient_aa,
+                    "transl":        transl_w,
+                },
+                "static_conf_logits": smplx_output["static_conf_logits"],
+                "joints_2d":  batch["joints_2d"].float(),   # (P, L, C, 17, 2)
+                "intrinsics": batch["intrinsics"].float(),  # (P, L, C, 3, 3)
+                "extrinsics": batch["extrinsics"].float(),  # (P, L, C, 3, 4)
+                "bbx_xys":    batch["bbx_xys"].float(),     # (P, L, C, 3)
+            }
+            pp_cfg = postprocess_cfg or {}
+            pp_out = postprocess(
+                pp_inputs,
+                n_iters=pp_cfg.get("n_iters", 100),
+                lr=pp_cfg.get("lr", 0.3),
+                loss_kp_w=pp_cfg.get("loss_kp_w", 0.5),
+                loss_interpen_w=pp_cfg.get("loss_interpen_w", 2e3),
+                sdf_iters=pp_cfg.get("sdf_iters", 0),
+                full_vertices=pp_cfg.get("full_vertices", True),
+                scene_ptr=batch.ptr,
+            )
+            transl_w         = pp_out["transl"]
+            global_orient_aa = pp_out["global_orient"]
+            body_pose_flat   = body_pose_flat.clone()
+            body_pose_flat[:, :, :63] = pp_out["body_pose"]
 
         # Prepare SMPL parameters in world coordinates (in axis-angle format)
         pred_smpl_params_w = {
@@ -184,7 +225,7 @@ def evaluate_and_save(
             "global_orient": global_orient_aa,  # (P, L, 3) in axis-angle
             "body_pose": body_pose_flat,  # (P, L, 162) in axis-angle, flattened
             "expression": smplx_output["expression"],  # (P, L, 10)
-            "transl": camera_output["transl_w"],  # (P, L, 3)
+            "transl": transl_w,  # (P, L, 3)
         }
 
         # Get sequence names from batch
@@ -274,6 +315,9 @@ def main(cfg: DictConfig) -> None:
         output_dir=output_dir,
         device=device,
         accelerator=accelerator,
+        postprocess=cfg.eval.get("postprocess", False),
+        debug=cfg.eval.get("debug", False),
+        postprocess_cfg=dict(cfg.eval.get("postprocess_cfg", {})),
     )
 
     log.info("Evaluation completed successfully!")

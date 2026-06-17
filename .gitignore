@@ -9,3 +9,6 @@ scripts/
 weights/
 train.sh
 eval.sh
+GVHMR/
+PromptHMR/
+sam-3d-body/
