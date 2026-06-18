@@ -6,35 +6,24 @@ from pytorch3d.transforms import axis_angle_to_matrix
 import src.utils.matrix as matrix
 from src.utils.net import gaussian_smooth
 from src.utils.smplx_layer import SMPLXLayer
-from src.utils.smplx_lite import SmplxLiteV437Coco17
 
-# Lazy-initialized singletons
-_smplx: SMPLXLayer = None
-_smplx_lite: SmplxLiteV437Coco17 = None
-_smplx_coco17: SmplxLiteV437Coco17 = None
-_smplx_full_layer: SMPLXLayer = None   # full_vertices=True  (10475 verts)
-_smplx_sparse_layer: SMPLXLayer = None  # full_vertices=False (437 verts)
+# SMPL-X kinematic joint indices for the 12 body COCO keypoints (shoulders → ankles).
+# Skips face landmarks (nose/eyes/ears, COCO 0-4) which require J_regressor_extra.
+SMPLX_TO_COCO_BODY = torch.tensor([16, 17, 18, 19, 20, 21, 1, 2, 4, 5, 7, 8])
+COCO_BODY_IDX      = torch.tensor([5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
 
-
-def _get_smplx() -> SMPLXLayer:
-    global _smplx
-    if _smplx is None:
-        _smplx = SMPLXLayer()
-    return _smplx
+# Dict-based cache keyed by vert_ids_path (None = full 10475-vert model)
+SMPLX_LAYERS: dict = {}
 
 
-def _get_smplx_lite() -> SmplxLiteV437Coco17:
-    global _smplx_lite
-    if _smplx_lite is None:
-        _smplx_lite = SmplxLiteV437Coco17()
-    return _smplx_lite
+def _get_layer(vert_ids_path=None) -> SMPLXLayer:
+    if vert_ids_path not in SMPLX_LAYERS:
+        SMPLX_LAYERS[vert_ids_path] = SMPLXLayer(
+            full_vertices=vert_ids_path is None,
+            vert_ids_path=vert_ids_path,
+        )
+    return SMPLX_LAYERS[vert_ids_path]
 
-
-def _get_smplx_coco17() -> SmplxLiteV437Coco17:
-    global _smplx_coco17
-    if _smplx_coco17 is None:
-        _smplx_coco17 = SmplxLiteV437Coco17()
-    return _smplx_coco17
 
 
 def get_static_joint_mask(w_j3d, vel_thr=0.25, smooth=False, repeat_last=False):
@@ -59,7 +48,7 @@ def fk_world(params: dict) -> torch.Tensor:
     params keys: body_pose (P,L,63), betas (P,10) or (P,L,10),
                  global_orient (P,L,3), transl (P,L,3).
     """
-    smplx = _get_smplx().to(params["body_pose"].device)
+    smplx = _get_layer().to(params["body_pose"].device)
     P, L = params["body_pose"].shape[:2]
     betas = params["betas"]
     if betas.ndim == 2:
@@ -73,37 +62,10 @@ def fk_world(params: dict) -> torch.Tensor:
     return joints.reshape(P, L, -1, 3)  # (P, L, 55, 3)
 
 
-def fk_world_coco17(params: dict) -> torch.Tensor:
-    """Run FK on world-space SMPL params and return COCO17 joints (P, L, 17, 3)."""
-    model = _get_smplx_coco17().to(params["body_pose"].device)
-    P, L = params["body_pose"].shape[:2]
-    betas = params["betas"]
-    if betas.ndim == 2:
-        betas = betas.unsqueeze(1).expand(P, L, -1)
-    _, joints = model(
-        body_pose=params["body_pose"].reshape(P * L, -1),
-        betas=betas.reshape(P * L, -1),
-        global_orient=params["global_orient"].reshape(P * L, -1),
-        transl=params["transl"].reshape(P * L, -1),
-    )
-    return joints.reshape(P, L, 17, 3)  # (P, L, 17, 3)
-
-
-def _get_smplx_full_layer(full_vertices: bool = True) -> SMPLXLayer:
-    global _smplx_full_layer, _smplx_sparse_layer
-    if full_vertices:
-        if _smplx_full_layer is None:
-            _smplx_full_layer = SMPLXLayer(full_vertices=True)
-        return _smplx_full_layer
-    else:
-        if _smplx_sparse_layer is None:
-            _smplx_sparse_layer = SMPLXLayer(full_vertices=False)
-        return _smplx_sparse_layer
-
 
 def get_smplx_hand_means(device) -> tuple[torch.Tensor, torch.Tensor]:
     """Return (left_hand_mean, right_hand_mean) each (45,) from the SMPLXLayer."""
-    model = _get_smplx_full_layer().to(device)
+    model = _get_layer().to(device)
     return model.left_hand_mean.detach(), model.right_hand_mean.detach()
 
 
@@ -111,7 +73,7 @@ def fk_world_verts(
     params: dict,
     lhand_pose: torch.Tensor | None = None,
     rhand_pose: torch.Tensor | None = None,
-    full_vertices: bool = True,
+    vert_ids_path: str | None = None,
 ) -> torch.Tensor:
     """Run FK and return SMPL-X vertices (P, L, V, 3).
 
@@ -119,9 +81,9 @@ def fk_world_verts(
         params: body_pose (P,L,63), betas (P,10), global_orient (P,L,3), transl (P,L,3).
         lhand_pose: (P, L, 45) left hand pose in axis-angle; None = model mean.
         rhand_pose: (P, L, 45) right hand pose in axis-angle; None = model mean.
-        full_vertices: True → 10475 vertices (accurate SDF); False → 437 vertices (faster).
+        vert_ids_path: path to .npy file of vertex indices to generate; None = full 10475.
     """
-    model = _get_smplx_full_layer(full_vertices).to(params["body_pose"].device)
+    model = _get_layer(vert_ids_path).to(params["body_pose"].device)
     P, L = params["body_pose"].shape[:2]
     betas = params["betas"]
     if betas.ndim == 2:
@@ -134,7 +96,7 @@ def fk_world_verts(
         left_hand_pose=lhand_pose.reshape(P * L, -1) if lhand_pose is not None else None,
         right_hand_pose=rhand_pose.reshape(P * L, -1) if rhand_pose is not None else None,
     )
-    return verts.reshape(P, L, -1, 3)  # (P, L, V, 3) — V=10475 or 437
+    return verts.reshape(P, L, -1, 3)  # (P, L, V, 3) — V=10475, 2621, or 437
 
 
 def fk_world_intermediate(params: dict):
@@ -143,7 +105,7 @@ def fk_world_intermediate(params: dict):
     Uses first 22 body joints. Returns joints (P, L, 22, 3) and
     4x4 transform matrices (P, L, 22, 4, 4).
     """
-    body_model = _get_smplx_lite().to(params["body_pose"].device)
+    body_model = _get_layer().to(params["body_pose"].device)
     P, L = params["body_pose"].shape[:2]
     betas = params["betas"]
     if betas.ndim == 2:

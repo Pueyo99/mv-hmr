@@ -16,7 +16,7 @@ from src.datasets import Harmony4DDataset, H36MDataset, InterleavedLoader
 from src.models.mvhmr import MVHMR
 from src.utils.bbx import compute_cliff_bbx
 from src.utils.keypoints import normalize_kp2d
-from src.utils.postprocess import postprocess
+from src.utils.postprocess import postprocess as run_postprocess
 
 log = logging.getLogger(__name__)
 
@@ -103,7 +103,7 @@ def load_checkpoint(model, checkpoint_path: str, accelerator: Accelerator):
     log.info("Checkpoint loaded successfully")
 
 
-_DEBUG_SEQUENCE = "03_grappling2/030_grappling2"
+_DEBUG_SEQUENCE = "03_grappling2/037_grappling2"
 
 
 @torch.no_grad()
@@ -204,14 +204,17 @@ def evaluate_and_save(
                 "bbx_xys":    batch["bbx_xys"].float(),     # (P, L, C, 3)
             }
             pp_cfg = postprocess_cfg or {}
-            pp_out = postprocess(
+            pp_out = run_postprocess(
                 pp_inputs,
                 n_iters=pp_cfg.get("n_iters", 100),
                 lr=pp_cfg.get("lr", 0.3),
                 loss_kp_w=pp_cfg.get("loss_kp_w", 0.5),
+                loss_smooth_w=pp_cfg.get("loss_smooth_w", 0.25),
+                loss_pose_smooth_w=pp_cfg.get("loss_pose_smooth_w", 0.1),
                 loss_interpen_w=pp_cfg.get("loss_interpen_w", 2e3),
                 sdf_iters=pp_cfg.get("sdf_iters", 0),
-                full_vertices=pp_cfg.get("full_vertices", True),
+                sdf_mode=pp_cfg.get("sdf_mode", "simplified"),
+                sdf_smooth_scale=pp_cfg.get("sdf_smooth_scale", 4.0),
                 scene_ptr=batch.ptr,
             )
             transl_w         = pp_out["transl"]

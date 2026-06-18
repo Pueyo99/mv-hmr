@@ -79,6 +79,7 @@ class SMPLXLayer(nn.Module):
         num_betas: int = 10,
         num_expression: int = 10,
         full_vertices: bool = False,
+        vert_ids_path: str | None = None,
     ):
         super().__init__()
 
@@ -97,7 +98,9 @@ class SMPLXLayer(nn.Module):
         self.faces = data_struct.f  # (F, 3) — numpy, for rendering
 
         # --- Vertex subsetting ---
-        if full_vertices:
+        if vert_ids_path is not None:
+            vert_ids = torch.from_numpy(np.load(vert_ids_path).astype(np.int64))
+        elif full_vertices:
             v_num = data_struct.v_template.shape[0]
             vert_ids = torch.arange(v_num)
         else:

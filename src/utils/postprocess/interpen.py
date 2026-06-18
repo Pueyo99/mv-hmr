@@ -10,7 +10,8 @@ from pytorch_sdf import sdf as _sdf_module
 
 
 _FACE_IDX_PATH = Path(__file__).parent.parent.parent / "utils/files/smplx_simplified_face_idx.npy"
-_msdf = None
+
+CACHE: dict = {}  # keyed by (face_idx_path_str, valid_vertices_idx is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -29,7 +30,7 @@ def _get_iou(bbox1: torch.Tensor, bbox2: torch.Tensor) -> torch.Tensor:
         torch.zeros_like(bbox1[:, 0]),
     )
     union = torch.max(bbox1[:, 1], bbox2[:, 1]) - torch.min(bbox1[:, 0], bbox2[:, 0])
-    return torch.prod(intersection, dim=1) / torch.prod(union, dim=1)
+    return torch.prod(intersection, dim=1) / torch.prod(union, dim=1).clamp(min=1e-9)
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +55,7 @@ class MultiSDF:
         self,
         face_idx_path: str,
         part_mesh_path: str | None = None,
-        max_batch_size: int = 4,
+        max_batch_size: int = 50,
         valid_vertices_idx=None,
         distance_method: str = "bvh",
     ):
@@ -81,8 +82,6 @@ class MultiSDF:
     def multi_people_sdf_loss(
         self,
         bodies_vertices: list[torch.Tensor],
-        bodies_sampled_verts=None,
-        bodies_contacts=None,
         ignore_fist_t_frames: int = 10,
         weight: float = 1.0,
     ) -> torch.Tensor:
@@ -90,8 +89,6 @@ class MultiSDF:
 
         Args:
             bodies_vertices: list of (T, V, 3) tensors, one per person.
-            bodies_sampled_verts: optional list of (T, S, 3) pre-sampled query points.
-            bodies_contacts: optional list of (T, V) contact-weight tensors.
             ignore_fist_t_frames: skip the first N frames (warmup).
             weight: scalar loss weight.
         Returns:
@@ -113,16 +110,8 @@ class MultiSDF:
                 if not valid_iou.any().item():
                     continue
 
-                if bodies_contacts is not None:
-                    contact_weights = bodies_contacts[body_id][valid_iou].contiguous()
-                    contact_weights = torch.clamp((contact_weights - 0.2) / 0.4, 0.0, 1.0)
-                else:
-                    contact_weights = 1.0
-
                 body_triangles_new = body_triangles[valid_iou].contiguous()
-                if bodies_sampled_verts is not None:
-                    query_verts = bodies_sampled_verts[body_id][valid_iou].contiguous()
-                elif self.valid_vertices_idx is not None:
+                if self.valid_vertices_idx is not None:
                     query_verts = body_vertices_other[valid_iou][:, self.valid_vertices_idx].contiguous()
                 else:
                     query_verts = body_vertices_other[valid_iou].contiguous()
@@ -138,25 +127,8 @@ class MultiSDF:
                         body_triangles_new[s:e].contiguous(),
                         None,
                     )
-                    w = (
-                        contact_weights[s:e].contiguous()
-                        if isinstance(contact_weights, torch.Tensor)
-                        else contact_weights
-                    )
-                    close_mask = (min_dist.abs() < 0.01) & (min_dist > 0.0)
-                    w = w * close_mask.float()
-                    if w.sum().item() > 0:
-                        d = min_dist.clamp(min=0.0)
-                        loss_contact = (w * torch.relu(d - 0.001).pow(2)).sum() / (w.sum() + 1e-8)
-                    else:
-                        loss_contact = torch.tensor(0.0, device=body_vertices.device)
-
-                    if inside.sum().item() == 0:
-                        loss_repulsion = torch.tensor(0.0, device=body_vertices.device)
-                    else:
-                        loss_repulsion = torch.relu(-0.002 - min_dist[inside]).pow(2).mean()
-
-                    total_loss = total_loss + 0.2 * loss_contact + loss_repulsion
+                    if inside.any().item():
+                        total_loss = total_loss + torch.relu(-0.002 - min_dist[inside]).pow(2).mean()
 
         return weight * total_loss
 
@@ -232,39 +204,44 @@ class MultiSDF:
 
 
 # ---------------------------------------------------------------------------
-# Lazy singleton
-# ---------------------------------------------------------------------------
-
-def _get_multisdf() -> MultiSDF:
-    global _msdf
-    if _msdf is None:
-        _msdf = MultiSDF(face_idx_path=_FACE_IDX_PATH, max_batch_size=8)
-    return _msdf
-
-
-# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def interpenetration_loss(verts: torch.Tensor, scene_ptr=None) -> torch.Tensor:
+def get_multisdf(face_idx_path=None, valid_vertices_idx=None) -> MultiSDF:
+    """Return a cached MultiSDF for the given face file and optional query mask."""
+    face_idx_path = face_idx_path or _FACE_IDX_PATH
+    key = (str(face_idx_path), valid_vertices_idx is not None)
+    if key not in CACHE:
+        CACHE[key] = MultiSDF(face_idx_path=str(face_idx_path), max_batch_size=8,
+                              valid_vertices_idx=valid_vertices_idx)
+    return CACHE[key]
+
+
+def interpenetration_loss(
+    verts: torch.Tensor,
+    scene_ptr=None,
+    face_idx_path=None,
+    valid_vertices_idx=None,
+) -> torch.Tensor:
     """SDF inter-person interpenetration loss, applied only within each scene.
 
     Args:
-        verts:     (P, L, V, 3) full SMPL-X vertices in world space (V=10475).
-        scene_ptr: 1-D int tensor (n_scenes+1) marking boundaries in P dimension.
-                   If None, all P people are treated as one scene.
+        verts:             (P, L, V, 3) SMPL-X vertices in world space.
+        scene_ptr:         1-D int tensor (n_scenes+1); None = all P in one scene.
+        face_idx_path:     path to .npy face index file; None = default simplified mesh.
+        valid_vertices_idx: optional bool mask (V,) to filter query vertices.
     Returns:
         Scalar loss (zero when every scene has fewer than 2 people).
     """
     P = verts.shape[0]
     if scene_ptr is None:
         scene_ptr = torch.tensor([0, P], device=verts.device)
-    msdf = _get_multisdf()
+    msdf = get_multisdf(face_idx_path, valid_vertices_idx)
     loss = verts.new_zeros(1).squeeze()
     for i in range(len(scene_ptr) - 1):
         s, e = int(scene_ptr[i]), int(scene_ptr[i + 1])
         if e - s < 2:
             continue
-        bodies = [verts[p] for p in range(s, e)]  # list of (L, V, 3)
-        loss = loss + msdf.multi_people_sdf_loss(bodies, ignore_fist_t_frames=0)
+        bodies = [verts[p] for p in range(s, e)]
+        loss = loss + msdf.multi_people_sdf_loss(bodies)
     return loss

@@ -8,19 +8,22 @@ experiment:
 # Evaluation settings
 eval:
   checkpoint: /home/usuaris/imatge/jorge.pueyo/second-publication/mv-hmr/outputs/${experiment.name}/${experiment.name}/checkpoints/best  # Path to checkpoint directory (required, set via CLI or update here)
-  output_dir: predictions/sdf_debug # Directory to save predictions
+  output_dir: predictions/sdf_reduced # Directory to save predictions
   split: val
   batch_size: 1 # Batch size for evaluation
   num_workers: 4  # Number of workers for data loading
   postprocess: true        # Enable gradient-based postprocessing; false disables it
   debug: false             # If true, only processes sequence "03_grappling2/030_grappling2"
   postprocess_cfg:
-    n_iters: 50           # LBFGS outer steps (each runs up to max_iter=6 line-search evals)
+    n_iters: 100           # LBFGS outer steps (each runs up to max_iter=6 line-search evals)
     lr: 0.3               # Learning rate
     loss_kp_w: 0.5        # 2D reprojection loss weight (GMOF, normalized by bbox size)
-    loss_interpen_w: 10.0 # SDF interpenetration loss weight; 0 disables interpen term
-    sdf_iters: 50         # Number of final LBFGS steps that include SDF loss; 0 disables SDF entirely
-    full_vertices: true   # Use all 10475 SMPL-X vertices for SDF; false uses 437 (faster, less accurate)
+    loss_smooth_w: 0.25       # Translation velocity + acceleration smoothness weight
+    loss_pose_smooth_w: 0.2   # SO(3) geodesic pose smoothness weight (temp_pose_loss at d=1,3)
+    loss_interpen_w: 50.0     # SDF interpenetration loss weight; 0 disables interpen term
+    sdf_iters: 30         # Number of final LBFGS steps that include SDF loss; 0 disables SDF entirely
+    sdf_mode: simplified  # Vertex set for SDF: "full" (10475), "sparse" (437), "simplified" (2621)
+    sdf_smooth_scale: 8.0 # Multiplier on loss_smooth_w during SDF steps to suppress jitter
 
 datasets:
   chunk_size: 100   # number of frames per training window
