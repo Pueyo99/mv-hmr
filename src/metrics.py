@@ -1,6 +1,15 @@
+from pathlib import Path
+
 import torch
 from einops import einsum, rearrange, repeat
 from torchmetrics import Metric
+
+from src.utils.postprocess.fk import fk_world_verts as _fk_world_verts
+from src.utils.postprocess.interpen import interpenetration_metric as _interpen_metric
+
+_FILES = Path(__file__).parent / "utils/files"
+_SDF_VERT_IDS_PATH = str(_FILES / "smplx_sdf_vert_ids.npy")
+_SDF_FACE_PATH     = str(_FILES / "smplx_sdf_faces_local.npy")
 
 
 def world_to_camera(points_w: torch.Tensor, Rt: torch.Tensor):
@@ -35,9 +44,11 @@ class SMPLMetric(Metric):
         self.add_state("mp_pa_mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("inter_dist", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("accel", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("interpen_depth", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("total_samples", default=torch.tensor(0), dist_reduce_fx="sum")
         self.add_state("accel_samples", default=torch.tensor(0), dist_reduce_fx="sum")
         self.add_state("total_sequences", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("mp_sequences", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def update(
         self,
@@ -95,6 +106,20 @@ class SMPLMetric(Metric):
             self._compute_inter_dist(pred_j3d, target_j3d, mask, ptr) * m2mm
         )
 
+        # SDF interpenetration metric (multi-person sequences only)
+        is_multi_person = (int(ptr[1]) - int(ptr[0])) >= 2
+        if is_multi_person:
+            sdf_params = {
+                "body_pose":    preds["smplx"]["body_pose"][..., :63],
+                "betas":        preds["smplx"]["betas"],
+                "global_orient": preds["smplx"]["global_orient"],
+                "transl":       preds["camera"]["transl_w"],
+            }
+            sdf_verts = _fk_world_verts(sdf_params, vert_ids_path=_SDF_VERT_IDS_PATH)
+            depth, n_mp = _interpen_metric(sdf_verts, ptr, face_idx_path=_SDF_FACE_PATH)
+            self.interpen_depth += depth * m2mm
+            self.mp_sequences += n_mp
+
         # Compute the single person metrics
 
         pred_j3d, target_j3d, pred_verts, target_verts = self._align_pelvis(
@@ -129,6 +154,7 @@ class SMPLMetric(Metric):
             "inter_dist": self.inter_dist / self.total_sequences,
             "mp_pa_mpjpe": self.mp_pa_mpjpe / self.total_sequences,
             "accel": self.accel / self.accel_samples.clamp(min=1),
+            "interpen_depth": self.interpen_depth / self.mp_sequences.clamp(min=1),
         }
 
     def _compute_jpe(self, preds: torch.Tensor, target: torch.Tensor):

@@ -1,7 +1,9 @@
 """SMPL-X parameter loss for multi-view human mesh recovery."""
 
+from pathlib import Path
 from typing import Literal
 
+import numpy as np
 import torch
 import torch.nn as nn
 from einops import einsum
@@ -13,6 +15,12 @@ from pytorch3d.transforms import (
 )
 
 from src.utils.bbx import transl_to_weak_cam
+from src.utils.postprocess.interpen import interpenetration_loss as _interpen_loss
+from src.utils.postprocess.fk import fk_world_verts as _fk_world_verts
+
+_FILES = Path(__file__).parent / "utils/files"
+_SDF_VERT_IDS_PATH = str(_FILES / "smplx_sdf_vert_ids.npy")
+_SDF_FACE_PATH     = str(_FILES / "smplx_sdf_faces_local.npy")
 
 
 def _transl_world_to_camera(transl_w: torch.Tensor, Rt: torch.Tensor) -> torch.Tensor:
@@ -76,11 +84,13 @@ class SMPLXLoss(nn.Module):
         smplx: nn.Module = None,
         rot_rep: Literal["rotmat", "6d"] = "rotmat",
         loss_fn: Literal["mse", "l1"] = "mse",
+        interpen_start_epoch: int = 30,
     ):
         super().__init__()
         self.weights = weights
         self.smplx = smplx
         self.rot_rep = rot_rep
+        self.interpen_start_epoch = interpen_start_epoch
 
         # Select loss function
         if loss_fn == "mse":
@@ -188,6 +198,60 @@ class SMPLXLoss(nn.Module):
         }
 
         return loss, loss_dict
+
+    def temporal_smooth_loss(
+        self,
+        pred_transl_w: torch.Tensor,
+        pred_pose_6d: torch.Tensor,
+        mask: torch.Tensor = None,
+    ) -> tuple[torch.Tensor, dict]:
+        """Translation velocity+acceleration and SO(3) geodesic pose smoothness.
+
+        Args:
+            pred_transl_w: (P, L, 3) world-space translation.
+            pred_pose_6d:  (P, L, 54, 6) full pose in 6D rotation (joints 1-21 used).
+            mask:          (P, L) boolean mask for valid frames.
+
+        Returns:
+            loss: Weighted sum of smooth_transl and smooth_pose.
+            loss_dict: {"smooth_transl": ..., "smooth_pose": ...}
+        """
+        P, L = pred_transl_w.shape[:2]
+        device = pred_transl_w.device
+        m = mask if mask is not None else pred_transl_w.new_ones(P, L, dtype=torch.bool)
+
+        # --- Translation smoothness: velocity + acceleration ---
+        smooth_transl = pred_transl_w.new_zeros(1).squeeze()
+        if L > 1:
+            m1 = m[:, :-1] & m[:, 1:]                                  # (P, L-1)
+            vel = pred_transl_w[:, 1:] - pred_transl_w[:, :-1]
+            smooth_transl = (vel.pow(2).sum(-1) * m1).sum() / m1.sum().clamp(min=1)
+        if L > 2:
+            m2 = m[:, :-2] & m[:, 1:-1] & m[:, 2:]                    # (P, L-2)
+            acc = pred_transl_w[:, 2:] + pred_transl_w[:, :-2] - 2 * pred_transl_w[:, 1:-1]
+            smooth_transl = smooth_transl + (acc.pow(2).sum(-1) * m2).sum() / m2.sum().clamp(min=1)
+
+        # --- Pose smoothness: SO(3) geodesic velocity on body joints 1-21 ---
+        smooth_pose = pred_transl_w.new_zeros(1).squeeze()
+        if L > 1:
+            body_6d = pred_pose_6d[:, :, 1:22]                         # (P, L, 21, 6)
+            rotmat = rotation_6d_to_matrix(body_6d)                     # (P, L, 21, 3, 3)
+
+            def _geo_vel(d: int) -> torch.Tensor:
+                md = (m[:, :-d] & m[:, d:]).unsqueeze(-1)               # (P, L-d, 1)
+                diff = rotmat[:, :-d] @ rotmat[:, d:].transpose(-1, -2) # (P, L-d, 21, 3, 3)
+                I = torch.eye(3, device=device)
+                frob = torch.linalg.matrix_norm(diff - I, ord="fro")    # (P, L-d, 21)
+                return (frob * md).sum() / (md.sum() * 21).clamp(min=1)
+
+            smooth_pose = _geo_vel(1)
+            if L > 3:
+                smooth_pose = smooth_pose + 5.0 * _geo_vel(3)
+
+        w_transl = self.weights.get("smooth_transl", 0.0)
+        w_pose   = self.weights.get("smooth_pose",   0.0)
+        loss = w_transl * smooth_transl + w_pose * smooth_pose
+        return loss, {"smooth_transl": smooth_transl, "smooth_pose": smooth_pose}
 
     def transl_loss(
         self,
@@ -556,7 +620,7 @@ class SMPLXLoss(nn.Module):
 
         loss = sum(v * self.weights.get(k, 0.0) for k, v in loss_dict.items())
 
-        return loss, loss_dict
+        return loss, loss_dict, pred_verts_w
 
     def forward(
         self,
@@ -566,6 +630,8 @@ class SMPLXLoss(nn.Module):
         K: torch.Tensor = None,
         mask: torch.Tensor = None,
         bbx_xys: torch.Tensor = None,
+        scene_ptr=None,
+        epoch: int = 0,
     ) -> tuple[torch.Tensor, dict]:
         """Compute total SMPL-X parameter loss.
 
@@ -655,10 +721,36 @@ class SMPLXLoss(nn.Module):
             total_loss_dict.update(weak_cam_dict)
 
         # 5. Vertices and Joints Loss
+        pred_verts_w = None
         if self.smplx is not None and K is not None:
-            vj_loss, vj_dict = self.verts_joints_loss(preds, targets, Rt, K, mask=mask, reproj_mask=reproj_mask)
+            vj_loss, vj_dict, pred_verts_w = self.verts_joints_loss(preds, targets, Rt, K, mask=mask, reproj_mask=reproj_mask)
             total_loss += vj_loss
             total_loss_dict.update(vj_dict)
+
+        # 6. Temporal smoothness (translation + pose)
+        temporal_mask = mask.any(dim=-1) if mask is not None else None
+        smooth_loss, smooth_dict = self.temporal_smooth_loss(
+            preds["transl"], preds["pose"], mask=temporal_mask
+        )
+        total_loss += smooth_loss
+        total_loss_dict.update(smooth_dict)
+
+        # 7. SDF inter-person interpenetration
+        # Check first scene size — batches are homogeneous (all single or all multi-person).
+        is_multi_person = scene_ptr is not None and (int(scene_ptr[1]) - int(scene_ptr[0])) >= 2
+        if self.weights.get("interpen", 0.0) > 0.0 and is_multi_person and epoch >= self.interpen_start_epoch:
+            # self.smplx uses 437 verts — run a separate FK pass for the 2621-vert SDF mesh.
+            pose_aa = matrix_to_axis_angle(rotation_6d_to_matrix(preds["pose"]))  # (P, L, 54, 3)
+            sdf_params = {
+                "body_pose":    pose_aa[:, :, 1:22].reshape(*pose_aa.shape[:2], 63),
+                "betas":        preds["betas"],
+                "global_orient": pose_aa[:, :, 0],
+                "transl":       preds["transl"],
+            }
+            sdf_verts = _fk_world_verts(sdf_params, vert_ids_path=_SDF_VERT_IDS_PATH)  # (P, L, 2621, 3)
+            interpen = _interpen_loss(sdf_verts, scene_ptr, face_idx_path=_SDF_FACE_PATH)
+            total_loss += self.weights["interpen"] * interpen
+            total_loss_dict["interpen"] = interpen
 
         return total_loss, total_loss_dict
 

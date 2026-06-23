@@ -132,6 +132,57 @@ class MultiSDF:
 
         return weight * total_loss
 
+    def mean_penetration_depth(
+        self,
+        bodies_vertices: list[torch.Tensor],
+    ) -> tuple[torch.Tensor, int]:
+        """Mean depth of penetrating vertices across all ordered person pairs and frames.
+
+        Args:
+            bodies_vertices: list of (T, V, 3) tensors, one per person.
+        Returns:
+            (total_depth, n_inside): sum of penetration depths (meters) and vertex count.
+        """
+        device = bodies_vertices[0].device
+        total_depth = torch.tensor(0.0, device=device)
+        n_inside = 0
+
+        for main_id, body_main in enumerate(bodies_vertices):
+            bbox_main = _get_3d_bbox(body_main)
+            body_triangles = body_main[:, self.mesh_faces].detach()
+
+            for other_id, body_other in enumerate(bodies_vertices):
+                if other_id == main_id:
+                    continue
+
+                iou = _get_iou(bbox_main, _get_3d_bbox(body_other))
+                valid_iou = iou > 0.1
+                if not valid_iou.any().item():
+                    continue
+
+                body_triangles_new = body_triangles[valid_iou].contiguous()
+                if self.valid_vertices_idx is not None:
+                    query_verts = body_other[valid_iou][:, self.valid_vertices_idx].contiguous()
+                else:
+                    query_verts = body_other[valid_iou].contiguous()
+
+                total_frames = body_triangles_new.shape[0]
+                bs = min(self.max_batch_size, total_frames)
+                starts = list(range(0, total_frames, bs))
+                ends = starts[1:] + [total_frames]
+
+                for s, e in zip(starts, ends):
+                    min_dist, inside = self.sdf(
+                        query_verts[s:e].contiguous(),
+                        body_triangles_new[s:e].contiguous(),
+                        None,
+                    )
+                    if inside.any().item():
+                        total_depth = total_depth + (-min_dist[inside]).sum()
+                        n_inside += int(inside.sum().item())
+
+        return total_depth, n_inside
+
     # ------------------------------------------------------------------
     # Loss 2 — intra-body self-intersection (requires .ply part files)
     # ------------------------------------------------------------------
@@ -215,6 +266,40 @@ def get_multisdf(face_idx_path=None, valid_vertices_idx=None) -> MultiSDF:
         CACHE[key] = MultiSDF(face_idx_path=str(face_idx_path), max_batch_size=8,
                               valid_vertices_idx=valid_vertices_idx)
     return CACHE[key]
+
+
+def interpenetration_metric(
+    verts: torch.Tensor,
+    scene_ptr=None,
+    face_idx_path=None,
+) -> tuple[torch.Tensor, int]:
+    """Mean penetration depth across multi-person scenes, for evaluation.
+
+    Args:
+        verts:         (P, L, V, 3) SMPL-X vertices in world space.
+        scene_ptr:     1-D int tensor (n_scenes+1); None = all P in one scene.
+        face_idx_path: path to .npy face index file; None = default simplified mesh.
+    Returns:
+        (total_depth, n_mp_sequences):
+            total_depth:    sum of per-sequence mean penetration depths (meters).
+            n_mp_sequences: number of multi-person sequences processed.
+    """
+    P = verts.shape[0]
+    if scene_ptr is None:
+        scene_ptr = torch.tensor([0, P], device=verts.device)
+    msdf = get_multisdf(face_idx_path)
+    total_depth = verts.new_zeros(1).squeeze()
+    n_mp = 0
+    for i in range(len(scene_ptr) - 1):
+        s, e = int(scene_ptr[i]), int(scene_ptr[i + 1])
+        if e - s < 2:
+            continue
+        n_mp += 1
+        bodies = [verts[p] for p in range(s, e)]
+        depth, n_inside = msdf.mean_penetration_depth(bodies)
+        # normalise per sequence: mean depth over all penetrating vertices
+        total_depth = total_depth + (depth / max(n_inside, 1))
+    return total_depth, n_mp
 
 
 def interpenetration_loss(

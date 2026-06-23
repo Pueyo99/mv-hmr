@@ -17,7 +17,7 @@ datasets:
       subsample_cameras: 6
     h36m:
       root: /home/g1jruiz/h36m/
-      enabled: true
+      enabled: false
     egohumans:
       root: /home/g1jruiz/egohumans/
       enabled: false
@@ -48,7 +48,7 @@ experiment:
   output_dir: outputs/${experiment.name}
 
 train:
-  batch_size: 32 
+  batch_size: 30 
   num_epochs: 1000
   grad_acc_steps: 1
   optimizer: 
@@ -100,3 +100,7 @@ weights:
   betas: 10.
   pose: 10.
   contact: 1.0       # BCE loss for static contact confidence prediction
+  smooth_transl: 0.0  # translation velocity + acceleration smoothness
+  smooth_pose: 0.0    # SO(3) geodesic pose smoothness (body joints, d=1 and d=3)
+  interpen: 50.0      # SDF inter-person interpenetration (curriculum, starts at interpen_start_epoch)
+  interpen_start_epoch: 100  # epoch at which SDF interpenetration loss activates

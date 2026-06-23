@@ -337,6 +337,8 @@ class Trainer:
             K=inputs["intrinsics"],
             mask=inputs.get("mask", None),
             bbx_xys=inputs.get("bbx_xys", None),
+            scene_ptr=inputs.get("ptr"),
+            epoch=epoch,
         )
 
         return loss, loss_dict

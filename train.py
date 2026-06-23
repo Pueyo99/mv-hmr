@@ -257,7 +257,11 @@ def main(cfg: DictConfig) -> None:
     model = build_model(cfg, device)
     optimizer = build_optimizer(cfg, model)
     scheduler = build_scheduler(cfg, optimizer)
-    loss = SMPLXLoss(cfg.weights, smplx=smplx).to(device)
+    loss = SMPLXLoss(
+        cfg.weights,
+        smplx=smplx,
+        interpen_start_epoch=cfg.weights.get("interpen_start_epoch", 30),
+    ).to(device)
 
     train_loader = build_dataloader(cfg, split="train")
     val_loader = build_dataloader(cfg, split="val")
