@@ -172,7 +172,7 @@ class SMPLMetric(Metric):
             "inter_dist": self.inter_dist / self.total_sequences,
             "mp_pa_mpjpe": self.mp_pa_mpjpe / self.total_sequences,
             "accel": self.accel / self.accel_samples.clamp(min=1),
-            "jitter": self.jitter / self.jitter_samples.clamp(min=1),
+            "jitter": self.jitter / self.jitter_samples.clamp(min=1) / 10,  # units: 10 m/s³
             "interpen_depth": self.interpen_depth / self.mp_sequences.clamp(min=1),
         }
 
