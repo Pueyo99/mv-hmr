@@ -41,12 +41,16 @@ class SMPLMetric(Metric):
         self.add_state("pa_mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("pve", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("pve_t_sc", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("pve_t_sc_samples", default=torch.tensor(0), dist_reduce_fx="sum")
         self.add_state("mp_pa_mpjpe", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("inter_dist", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("accel", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("jitter", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("interpen_depth", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("total_samples", default=torch.tensor(0), dist_reduce_fx="sum")
         self.add_state("accel_samples", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("jitter_samples", default=torch.tensor(0), dist_reduce_fx="sum")
         self.add_state("total_sequences", default=torch.tensor(0), dist_reduce_fx="sum")
         self.add_state("mp_sequences", default=torch.tensor(0), dist_reduce_fx="sum")
 
@@ -130,6 +134,10 @@ class SMPLMetric(Metric):
         self.accel += accel_err.sum()
         self.accel_samples += accel_valid
 
+        jitter_val, jitter_valid = self._compute_jitter(pred_j3d, mask)
+        self.jitter += jitter_val.sum()
+        self.jitter_samples += jitter_valid
+
         pred_j3d = pred_j3d[mask].clone()
         target_j3d = target_j3d[mask].clone()
         pred_verts = pred_verts[mask].clone()
@@ -144,6 +152,15 @@ class SMPLMetric(Metric):
         self.mpjpe += self._compute_jpe(pred_j3d, target_j3d).sum() * m2mm
         self.pve += self._compute_jpe(pred_verts, target_verts).sum() * m2mm
 
+        # PVE-T-SC: per-vertex error in T-pose with scale correction (isolates shape)
+        person_valid = mask.any(dim=(1, 2))
+        self.pve_t_sc += self._compute_pve_t_sc(
+            preds["smplx"]["betas"],
+            target["betas"],
+            mask,
+        ) * m2mm
+        self.pve_t_sc_samples += person_valid.sum()
+
     def compute(self):
         # Compute the final metric value
 
@@ -151,9 +168,11 @@ class SMPLMetric(Metric):
             "pa_mpjpe": self.pa_mpjpe / self.total_samples,
             "mpjpe": self.mpjpe / self.total_samples,
             "pve": self.pve / self.total_samples,
+            "pve_t_sc": self.pve_t_sc / self.pve_t_sc_samples.clamp(min=1),
             "inter_dist": self.inter_dist / self.total_sequences,
             "mp_pa_mpjpe": self.mp_pa_mpjpe / self.total_sequences,
             "accel": self.accel / self.accel_samples.clamp(min=1),
+            "jitter": self.jitter / self.jitter_samples.clamp(min=1),
             "interpen_depth": self.interpen_depth / self.mp_sequences.clamp(min=1),
         }
 
@@ -299,6 +318,120 @@ class SMPLMetric(Metric):
         n_valid = valid_accel.sum()
 
         return normed, n_valid
+
+    def _compute_jitter(
+        self,
+        pred_j3d: torch.Tensor,
+        mask: torch.Tensor,
+        fps: int = 30,
+    ):
+        """Jerk (3rd derivative) magnitude of predicted joints, measuring temporal smoothness.
+
+        A frame's jitter is valid only when frames [i-1, i, i+1, i+2] are all valid.
+
+        Args:
+            pred_j3d: (P, L, C, J, 3) predicted joints in camera coordinates.
+            mask: (P, L, C) boolean mask for valid camera-frame pairs.
+            fps: Frames per second for scaling.
+
+        Returns:
+            normed: Jitter tensor (P, L-3, C), zeroed where invalid.
+            n_valid: Number of valid jitter entries (scalar tensor).
+        """
+        temporal_mask = mask.any(dim=-1)  # (P, L)
+
+        # 3rd-order finite difference: J[t+3] - 3*J[t+2] + 3*J[t+1] - J[t]
+        jerk = (
+            pred_j3d[:, 3:]
+            - 3 * pred_j3d[:, 2:-1]
+            + 3 * pred_j3d[:, 1:-2]
+            - pred_j3d[:, :-3]
+        )  # (P, L-3, C, J, 3)
+        normed = torch.linalg.norm(jerk, dim=-1).mean(dim=-1)  # (P, L-3, C)
+
+        if fps is not None:
+            normed = normed * fps**3
+
+        valid_jitter = (
+            temporal_mask[:, :-3]
+            & temporal_mask[:, 1:-2]
+            & temporal_mask[:, 2:-1]
+            & temporal_mask[:, 3:]
+        )  # (P, L-3)
+        valid_jitter = valid_jitter.unsqueeze(-1).expand_as(normed)  # (P, L-3, C)
+
+        normed = normed * valid_jitter
+        n_valid = valid_jitter.sum()
+
+        return normed, n_valid
+
+    def _compute_pve_t_sc(
+        self,
+        pred_betas: torch.Tensor,
+        target_betas: torch.Tensor,
+        mask: torch.Tensor,
+    ):
+        """Per-vertex error in T-pose with scale correction to isolate shape accuracy.
+
+        Computes T-pose vertices for predicted and target betas (zero pose), aligns
+        them to a common origin (mean vertex), applies optimal isotropic scale correction
+        to the prediction, then computes mean per-vertex L2 error.
+
+        Args:
+            pred_betas: (P, num_betas) predicted shape parameters.
+            target_betas: (P, L, num_betas) target shape parameters (only first frame used).
+            mask: (P, L, C) boolean mask; used to derive per-person validity.
+
+        Returns:
+            Scalar — sum of PVE-T-SC (mm, after m2mm is applied by caller) over valid people.
+        """
+        P = pred_betas.shape[0]
+        device = pred_betas.device
+
+        # Use per-person validity: a person is valid if they have at least one valid frame
+        person_valid = mask.any(dim=(1, 2))  # (P,)
+
+        if not person_valid.any():
+            return pred_betas.new_zeros(1).squeeze()
+
+        # Build zero-pose inputs for SMPL-X T-pose computation
+        zero_go = pred_betas.new_zeros(P, 3)         # (P, 3)
+        zero_bp = pred_betas.new_zeros(P, 21 * 3)    # (P, 63)
+
+        # target_betas may be (P, L, D); use first valid frame's betas per person
+        if target_betas.dim() == 3:
+            target_betas_p = target_betas[:, 0, :]   # (P, D)
+        else:
+            target_betas_p = target_betas             # (P, D)
+
+        pred_betas_p = pred_betas  # already (P, D)
+
+        # Forward pass with zero pose to get T-pose vertices
+        pred_tpose, _ = self.smplx(
+            body_pose=zero_bp,
+            betas=pred_betas_p,
+            global_orient=zero_go,
+        )  # (P, V, 3)
+        target_tpose, _ = self.smplx(
+            body_pose=zero_bp,
+            betas=target_betas_p,
+            global_orient=zero_go,
+        )  # (P, V, 3)
+
+        # Center both at their mean vertex
+        pred_tpose = pred_tpose - pred_tpose.mean(dim=1, keepdim=True)
+        target_tpose = target_tpose - target_tpose.mean(dim=1, keepdim=True)
+
+        # Optimal isotropic scale: s* = argmin ||s*P - T||² = <P,T>/<P,P>
+        pred_flat = pred_tpose[person_valid].reshape(person_valid.sum(), -1)  # (P', V*3)
+        tgt_flat = target_tpose[person_valid].reshape(person_valid.sum(), -1)
+        scale = (pred_flat * tgt_flat).sum(dim=-1) / (pred_flat * pred_flat).sum(dim=-1).clamp(min=1e-8)
+
+        pred_scaled = scale[:, None, None] * pred_tpose[person_valid]  # (P', V, 3)
+        target_valid = target_tpose[person_valid]
+
+        error = torch.sqrt(((pred_scaled - target_valid) ** 2).sum(dim=-1)).mean(dim=-1)  # (P',)
+        return error.sum()
 
     def _compute_inter_dist(
         self,
